@@ -186,7 +186,18 @@ public:
         return earliest;
     }
 
-    [[nodiscard]] bool empty() const override { return size() == 0; }
+    [[nodiscard]] bool empty() const override {
+        if (fused_replay_) {
+            for (const auto& lane : replay_lanes_) {
+                if (laneSize_(lane) != 0) return false;
+            }
+            return true;
+        }
+        for (const auto* connection : connections_) {
+            if (connection->sharedBroadcastQueuedCount() != 0) return false;
+        }
+        return true;
+    }
     [[nodiscard]] bool full() const override { return false; }
 
     [[nodiscard]] size_t size() const override {
@@ -297,7 +308,8 @@ private:
         ReplayLane& lane) const noexcept {
 #if CHRONON_ENABLE_OUTPORT_CANCELLATION
         uint64_t head = lane.transport->consumerSequence(*lane.cursor);
-        const uint64_t cancel_before = lane.cancel_before->load(std::memory_order_acquire);
+        // Pure scalar threshold; transport->peek() provides payload acquire.
+        const uint64_t cancel_before = lane.cancel_before->load(std::memory_order_relaxed);
         if (head < cancel_before) {
             head = cancel_before;
             lane.transport->advance(*lane.cursor, head);

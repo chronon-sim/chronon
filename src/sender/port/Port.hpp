@@ -222,28 +222,42 @@ struct InPortSelectiveFlushState {
     using Predicate = SelectiveFlushPredicate<T>;
     using KeyExtractor = typename Predicate::KeyExtractor;
 
-    std::vector<Predicate> slots;
-    /// High-water mark tracking for diagnostics (CHRONON_STAGE_TRACE).
-    size_t high_water = 0;
+    // Store the first four predicates inline and reuse overflow capacity after retirement.
+    size_t count = 0;
+    size_t high_water = 0;  ///< High-water mark for CHRONON_STAGE_TRACE.
+    std::array<Predicate, 4> inline_slots{};
+    std::vector<Predicate> overflow;
+
+    [[nodiscard]] const Predicate& predicate(size_t i) const noexcept {
+        return i < inline_slots.size() ? inline_slots[i] : overflow[i - inline_slots.size()];
+    }
+
+    Predicate& predicate(size_t i) noexcept {
+        return i < inline_slots.size() ? inline_slots[i] : overflow[i - inline_slots.size()];
+    }
 
     void install(uint64_t flush_cycle, FlushRange keep_range, KeyExtractor key_extractor) {
         // Calls for the same field in one cycle describe one architectural
         // flush. Intersect them in place; different fields remain independent.
-        for (auto& p : slots) {
+        for (size_t i = 0; i < count; ++i) {
+            auto& p = predicate(i);
             if (p.flush_cycle == flush_cycle && p.key_extractor == key_extractor) {
                 p.keep_range = p.keep_range.intersectedWith(keep_range);
                 return;
             }
         }
-        slots.push_back({flush_cycle, keep_range, key_extractor});
-        if (slots.size() > high_water) {
-            high_water = slots.size();
-        }
+        if (count < inline_slots.size())
+            inline_slots[count] = {flush_cycle, keep_range, key_extractor};
+        else
+            overflow.push_back({flush_cycle, keep_range, key_extractor});
+        ++count;
+        high_water = std::max(high_water, count);
     }
 
     [[nodiscard]] bool hasRetirementCandidate(uint64_t front_arrival,
                                               uint32_t max_incoming_delay) const noexcept {
-        for (const auto& p : slots) {
+        for (size_t i = 0; i < count; ++i) {
+            const auto& p = predicate(i);
             if (p.flush_cycle == 0 ||
                 front_arrival > lastAffectedArrival_(p.flush_cycle, max_incoming_delay)) {
                 return true;
@@ -255,8 +269,8 @@ struct InPortSelectiveFlushState {
     void retireBeforeArrival(uint64_t front_arrival, uint32_t max_incoming_delay,
                              std::optional<uint64_t> producer_progress_floor) noexcept {
         size_t i = 0;
-        while (i < slots.size()) {
-            const auto& p = slots[i];
+        while (i < count) {
+            const auto& p = predicate(i);
             // In epoch-free MPSC mode an empty lane can still publish an older
             // arrival after another lane exposes a future head. Wait until
             // every producer has completed all enqueue cycles covered by this
@@ -267,8 +281,9 @@ struct InPortSelectiveFlushState {
             }
             if (p.flush_cycle == 0 ||
                 front_arrival > lastAffectedArrival_(p.flush_cycle, max_incoming_delay)) {
-                slots[i] = slots.back();
-                slots.pop_back();
+                predicate(i) = predicate(count - 1);
+                if (count > inline_slots.size()) overflow.pop_back();
+                --count;
                 continue;
             }
             ++i;
@@ -276,15 +291,16 @@ struct InPortSelectiveFlushState {
     }
 
     [[nodiscard]] bool shouldCancel(const PortEnvelope<T>& message) const noexcept {
-        for (const auto& p : slots) {
+        for (size_t i = 0; i < count; ++i) {
+            const auto& p = predicate(i);
             if (message.enqueue_cycle >= p.flush_cycle) continue;
             if (!p.keep_range.keeps(p.key_extractor(message.data))) return true;
         }
         return false;
     }
 
-    [[nodiscard]] bool empty() const noexcept { return slots.empty(); }
-    [[nodiscard]] size_t active_slot_count() const noexcept { return slots.size(); }
+    [[nodiscard]] bool empty() const noexcept { return count == 0; }
+    [[nodiscard]] size_t active_slot_count() const noexcept { return count; }
 
 private:
     [[nodiscard]] static uint64_t lastAffectedArrival_(uint64_t flush_cycle,
