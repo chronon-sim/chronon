@@ -107,6 +107,7 @@ ObservationYAMLConfig makeEnabledConfig(const std::string& output_dir) {
 }
 
 void test_structured_log_boundaries() {
+    std::cout << "Testing structured log boundaries... ";
     struct LogUnit final : ObservableUnit {
         uint64_t cycle = 0;
         uint64_t getObserveCycle() const noexcept override { return cycle; }
@@ -125,8 +126,7 @@ void test_structured_log_boundaries() {
     manager.startBackend();
     const auto path = manager.backend()->outputDir() / "events.log";
 
-    // The first record would wrap a uint16_t size to zero. The next one
-    // exceeds both the argument metadata and the old size cache.
+    // Oversized payload (> UINT16_MAX) and > MAX_FORMAT_ARGS are rejected without wrapping.
     unit.info<"{}">(std::string(65502, 'x'));
     CHECK(unit.channelStats<ObservationChannel::Info>().dropped == 1);
     const std::string s("a\0b", 3);
@@ -150,46 +150,35 @@ void test_structured_log_boundaries() {
     }
     CHECK(!std::getline(input, line));
     std::filesystem::remove_all(cfg.output_dir);
+    std::cout << "PASSED\n";
 }
 
 void test_reinitialize_without_deadlock() {
     std::cout << "Testing ObservationManager reinitialize path... ";
-
     auto& mgr = ObservationManager::instance();
     mgr.reset();
-
     ObservationYAMLConfig cfg;
     cfg.enabled = false;
-
     mgr.initialize(cfg);
     mgr.initialize(cfg);
-
     assert(mgr.isInitialized());
     mgr.reset();
-
     std::cout << "PASSED\n";
 }
 
 void test_source_registry_freezes_after_backend_start() {
     std::cout << "Testing source registry freeze after backend start... ";
-
     auto& mgr = ObservationManager::instance();
     mgr.reset();
-
     auto cfg = makeEnabledConfig("/tmp/chronon_obs_hardening");
     mgr.initialize(cfg);
-
     [[maybe_unused]] auto* ctx0 = mgr.createContextForUnit("u0", []() { return 0ULL; });
     assert(ctx0 != nullptr);
-
     mgr.startBackend();
-
     [[maybe_unused]] auto* ctx1 = mgr.createContextForUnit("late_unit", []() { return 0ULL; });
     assert(ctx1 == nullptr);
-
     mgr.stopBackend();
     mgr.reset();
-
     std::cout << "PASSED\n";
 }
 
@@ -289,21 +278,20 @@ void test_reorder_buffer_force_flush() {
 
     ReorderBuffer rb(cfg);
 
-    auto buffer_event = [&](uint64_t cycle) {
+    auto buffer_event = [&](ReorderBuffer& target, uint64_t cycle) {
         [[maybe_unused]] ObservationQueue::RecordHeader header{};
         header.total_size =
             static_cast<uint16_t>(sizeof(ObservationQueue::RecordHeader) + sizeof(uint64_t));
         header.type = ObservationQueue::EventType::TIMELINE_EVENT;
         header.flags = 1;
         header.padding = 0;
-
         std::byte payload[sizeof(uint64_t)]{};
         std::memcpy(payload, &cycle, sizeof(cycle));
-        assert(rb.bufferEvent(&header, payload, sizeof(payload)));
+        CHECK(target.bufferEvent(&header, payload, sizeof(payload)));
     };
 
     for (uint64_t cycle = 1; cycle <= 6; ++cycle) {
-        buffer_event(cycle);
+        buffer_event(rb, cycle);
     }
 
     // With min_cycle=5 and watermark_cycles=1000, the cycle-based threshold
@@ -311,45 +299,28 @@ void test_reorder_buffer_force_flush() {
     // triggers because size (6) > max_buffer_events (4), flushing the oldest
     // half (3 events: cycles 1, 2, 3).
     rb.updateMinCycle(5);
-
     std::vector<BufferedRecord> ready;
     rb.flushReady(ready);
-    assert(ready.size() == 3);
-    assert(ready[0].cycle == 1);
-    assert(ready[1].cycle == 2);
-    assert(ready[2].cycle == 3);
+    assert(ready.size() == 3 && ready[0].cycle == 1 && ready[1].cycle == 2 && ready[2].cycle == 3);
     assert(rb.size() == 3);
 
     std::vector<BufferedRecord> remaining;
     rb.flushAll(remaining);
-    assert(remaining.size() == 3);
-    assert(remaining[0].cycle == 4);
-    assert(remaining[1].cycle == 5);
-    assert(remaining[2].cycle == 6);
+    assert(remaining.size() == 3 && remaining[0].cycle == 4 && remaining[1].cycle == 5 &&
+           remaining[2].cycle == 6);
 
     // Test watermark-based flush: when min_cycle exceeds watermark, cycle-based
     // threshold takes effect. Buffer 4 events at cycles 100-103 with min_cycle=1105.
     ReorderBuffer rb2(cfg);
     for (uint64_t cycle = 100; cycle <= 103; ++cycle) {
-        [[maybe_unused]] ObservationQueue::RecordHeader header{};
-        header.total_size =
-            static_cast<uint16_t>(sizeof(ObservationQueue::RecordHeader) + sizeof(uint64_t));
-        header.type = ObservationQueue::EventType::TIMELINE_EVENT;
-        header.flags = 1;
-        header.padding = 0;
-
-        std::byte payload[sizeof(uint64_t)]{};
-        std::memcpy(payload, &cycle, sizeof(cycle));
-        assert(rb2.bufferEvent(&header, payload, sizeof(payload)));
+        buffer_event(rb2, cycle);
     }
 
     // threshold = 1105 - 1000 = 105, flushes cycles < 105 → cycles 100-104
     rb2.updateMinCycle(1105);
     std::vector<BufferedRecord> ready2;
     rb2.flushReady(ready2);
-    assert(ready2.size() == 4);
-    assert(ready2[0].cycle == 100);
-    assert(ready2[3].cycle == 103);
+    assert(ready2.size() == 4 && ready2[0].cycle == 100 && ready2[3].cycle == 103);
 
     std::cout << "PASSED\n";
 }
@@ -1004,7 +975,6 @@ void test_pipeline_slice_name_cache_is_bounded() {
 int main() {
     std::cout << "=== Observation Hardening Tests ===\n\n";
 
-    test_structured_log_boundaries();
     test_reinitialize_without_deadlock();
     test_source_registry_freezes_after_backend_start();
     test_timeline_disabled_config_disables_producer();
@@ -1020,6 +990,7 @@ int main() {
     test_pivoted_csv_preserves_unowned_final_counter_columns();
     test_derived_counter_uses_event_counter_sources();
     test_pipeline_slice_name_cache_is_bounded();
+    test_structured_log_boundaries();
 
     std::cout << "\n=== Observation hardening tests PASSED ===\n";
     return 0;

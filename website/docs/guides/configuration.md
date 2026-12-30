@@ -204,7 +204,7 @@ seeds cycle 0 activity when the unit has not already deferred itself.
 
 ### Observation Configuration
 
-Chronon uses a unified observation model where debug, info, warn, error, and timeline events have independent channel enable settings. Categories and temporal filters are shared across all channels. Log channels are text-only (`events.log`); timeline events go to `timeline.pftrace`.
+Chronon uses a unified observation model where debug, info, warn, error, and timeline events have independent channel enable settings. Categories and temporal filters are shared across all channels. Log channels are text-only (`events.log`); timeline events go to `timeline.pftrace` and/or optional `trace.log`.
 
 ```yaml
 simulation:
@@ -242,6 +242,8 @@ simulation:
         enabled: true
       trace:
         enabled: true           # Gates unit timeline events
+        text: false             # Optional cycle-ordered TSV mirror (independent of timeline.enabled)
+        file: trace.log         # Filename when text: true
 
       # Shared temporal filters (apply to all channels)
       temporal:
@@ -262,12 +264,14 @@ simulation:
 
 `periodic_dump_cycles` never splits or pauses a run. Both execution paths use
 the same owner-based push path: Sequential publishes at exact cycle boundaries,
-while epoch-free workers publish counters owned by
-their scheduler clusters when local progress crosses the boundary. Records go
+while epoch-free workers align local cluster frontiers at each sampling boundary
+and publish counters owned by their scheduler clusters. Records go
 to the producer's lock-free SPSC observation queue. The CSV cycle is the
 nominal boundary; lookahead workers may be sampled within one configured
-run-ahead window of one another. When periodic counters are disabled, separate
-worker template instances compile the checks out of the execution loop.
+run-ahead window of one another while alignment prevents idle clusters from
+running ahead across subsequent sampling intervals. When periodic counters are
+disabled, separate worker template instances compile the checks out of the
+execution loop.
 
 ### Output Files
 
@@ -275,6 +279,7 @@ worker template instances compile the checks out of the execution loop.
 |------|----------|
 | `events.log` | Text logs (debug/info/warn/error) |
 | `timeline.pftrace` | Perfetto protobuf timeline: unit events and counter tracks |
+| `trace.log` | Cycle-ordered TSV mirror of unit timeline events when `logging.trace.text` is enabled |
 | `scheduler_timeline.pftrace` | Scheduler execution slices when scheduler timeline collection is enabled |
 | `counters.csv` | Counter snapshots |
 

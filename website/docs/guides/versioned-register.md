@@ -70,7 +70,7 @@ A single atomic `write_head_` with acquire/release ordering allows one writer an
 
 ### Depth
 
-The constructor `depth` parameter controls how many versions are retained. If a reader's cycle is older than all retained versions (skew exceeds depth), the oldest version is returned as a best-effort fallback.
+The constructor `depth` parameter controls how many versions are retained. Power-of-two depths use a single bitmask wrap on the hot path, while arbitrary positive depths remain supported via branchless wraparound. If a reader's cycle is older than all retained versions (skew exceeds depth), the oldest version is returned as a best-effort fallback.
 
 Use `DependencyGraph::requiredVersionedRegisterDepth(writer, readers, max_lookahead)` to compute the correct depth after `initialize()`. The result is `max_skew + 1` — the extra slot retains the baseline version that the slowest reader may still need. Do not use `max_lookahead_cycles` directly as the depth; that is off by one.
 

@@ -370,7 +370,10 @@ cancelOutsideInclusive<KeyFn>(a, b);
   only retirement may acquire-load existing scheduler progress while a flush
   is live
 - **Low overhead when unused**: receive performs one predictable empty-state
-  check; sender and envelope paths carry no selective generation state
+  check; sender and envelope paths carry no selective generation state. Up to
+  four live predicates per `InPort` reside in inline storage without heap
+  allocation, spilling to dynamic storage only when more than four unretired
+  predicates overlap
 - **Composable with epoch cancel**: both checks are evaluated — a message is dropped if *either* condition is met
 
 | Cancel Type | Scope | Granularity | Use Case |

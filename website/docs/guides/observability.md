@@ -296,14 +296,16 @@ ctx.setLookaheadMode(false);
 ```
 out/
 └── 20260124_143052/
-    ├── counters.csv         # Counter snapshots
-    ├── timeline.pftrace     # Perfetto protobuf timeline (unit events and counters)
+    ├── counters.csv               # Counter snapshots
+    ├── timeline.pftrace           # Perfetto protobuf timeline (unit events and counters)
+    ├── trace.log                  # Optional cycle-ordered TSV mirror of timeline events
     ├── scheduler_timeline.pftrace # Optional scheduler execution timeline
-    └── events.log           # Text logs (debug/info/warn/error)
+    └── events.log                 # Text logs (debug/info/warn/error)
 ```
 
 - **events.log** holds text output for the debug/info/warn/error log channels.
 - **timeline.pftrace** contains unit events and counter tracks (see below); created when `observation.timeline.enabled` is true (the default).
+- **trace.log** mirrors unit timeline events as deterministic tab-separated text lines when `observation.logging.trace.text` is true (independent of `observation.timeline.enabled`).
 - **scheduler_timeline.pftrace** contains scheduler execution slices when scheduler timeline collection is enabled.
 - **counters.csv** is created when counters are enabled with `csv_output: true`.
 
@@ -562,13 +564,61 @@ best case), and counter statistics — all keyed by the hierarchical track paths
 so they work unchanged on any model using the timeline API. See
 `scripts/trace_sql/README.md` for usage.
 
-## Structured Event Arguments
+### Text trace mirror (`trace.log`)
+
+Enable `observation.logging.trace.text: true` (or set a non-empty
+`ObservationBackend::Config::trace_file` in C++) to write a deterministic,
+diff-friendly TSV mirror of unit timeline events:
+
+```yaml
+simulation:
+  observation:
+    enabled: true
+    timeline:
+      enabled: false      # Optional: disable Perfetto when only text traces are needed
+    logging:
+      trace:
+        enabled: true
+        text: true
+        file: trace.log   # Relative to the timestamped run directory
+```
+
+Key properties:
+
+- **Independent of Perfetto** — `trace.text` works whether `timeline.enabled` is
+  `true` or `false`, allowing lightweight text-only trace diffing in regression
+  tests or dual Perfetto + TSV output.
+- **Deterministic per-cycle ordering** — in single-clock simulations, events
+  within each cycle are buffered per source and flushed in canonical lexical
+  unit-name order, independent of worker drain order or track-registration races.
+  Explicit-clock simulations follow exact physical-time and unit order.
+- **One escaped TSV line per wire record** — string fields use debug-escaped
+  quoting so embedded newlines or tabs cannot forge extra records:
+  - Pipeline slice: `<cycle>\t"<unit>"\t"<track>"\t<slot>\t"<category>"\tpipeline\tid=<id|0xhex>[\t"<key>"=<val>...]`
+  - Lane span / instant: `<cycle>\t"<unit>"\t"<track>"\t<slot>\t"<category>"\t<begin|end|instant>\t"<event>"\tflow=<uid>[\t"<key>"=<val>...]`
+- **Sink conflict validation** — before opening files, the backend verifies that
+  `trace.file` does not resolve to `events.log`, any per-channel log file,
+  `counters.csv` (when enabled), or `timeline.pftrace` (when enabled), throwing
+  `std::invalid_argument` on collision.
+
+## Structured Event and Log Arguments
 
 Use a low-cardinality compile-time event name and typed arguments:
 
 ```cpp
 event<"request">(CAT, arg<"id">(id));
 ```
+
+Text log channels (`debug`, `info`, `warn`, `error`) pack format arguments
+directly into the per-thread SPSC ring without heap allocation:
+
+- `std::string` and `std::string_view` arguments are encoded with a 16-bit byte
+  length prefix (`SizedString`), avoiding `strlen()` scans and preserving
+  embedded NUL bytes; `const char*` arguments remain NUL-terminated strings.
+- Each formatted log call supports up to `MAX_FORMAT_ARGS` (8) arguments and an
+  aligned record size up to `UINT16_MAX` (65,535 bytes); records exceeding the
+  16-bit frame limit are rejected and counted as drops rather than wrapping the
+  record header.
 
 ## ObservationManager
 
@@ -827,13 +877,16 @@ struct Config {
     std::string simulation_name;
 
     size_t service_buffer_bytes = 16 * 1024 * 1024;
+    std::string trace_file;  // Empty disables text traces (e.g. "trace.log")
 };
 ```
 
 ### Output Routing
 
-Log channels (debug/info/warn/error) are text-only and write to `events.log`.
-Structured timeline events and lanes go to `timeline.pftrace`.
+Log channels (debug/info/warn/error) are text-only and write to `events.log` (or
+their configured per-channel file). Structured timeline events and lanes write to
+`timeline.pftrace` when `timeline_enabled` is true and/or `trace_file` when
+non-empty.
 
 ## Backpressure
 

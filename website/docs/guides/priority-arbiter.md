@@ -179,7 +179,7 @@ Pipes are processed in index order. For each non-occupied pipe, walk the priorit
 
 Pairwise check across all winners and occupied pipes. Lower-index pipe has higher priority by default; call `setBankConflictPriority(BankConflictPriority::HigherPipeIndex)` to reverse the lane priority. If two addresses conflict (per the bank conflict predicate), the lower-priority winner is invalidated unless a pass rule allows it to proceed.
 
-Pass rules model architectural exceptions where certain source types may bypass bank conflicts (e.g., replay loads passing new loads).
+Pass rules model architectural exceptions where certain source types may bypass bank conflicts (e.g., replay loads passing new loads). Dense enum values (`< 64`) are evaluated via a precomputed 64-bit pass mask in O(1), with an automatic linear scan fallback for sparse enum values `>= 64`.
 
 ### 4. Idle Fill
 
@@ -334,7 +334,7 @@ Overflow rules are evaluated during winner selection. Since pipes are processed 
 
 | File | Description |
 |------|-------------|
-| `src/sender/util/PriorityArbiter.hpp` | Header-only implementation (~350 lines) |
+| `src/sender/util/PriorityArbiter.hpp` | Header-only implementation (~500 lines) |
 | `src/chronon/Util.hpp` | Re-exports types to `chronon::` namespace |
 
 ## Related Docs
