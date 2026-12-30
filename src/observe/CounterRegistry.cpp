@@ -201,7 +201,9 @@ bool CounterRegistry::pushOwnerSnapshots(uint64_t cycle, std::span<const size_t>
             uint64_t expected = cycle;
             (void)plan.last_pushed_cycle->compare_exchange_strong(
                 expected, claimed_from, std::memory_order_relaxed, std::memory_order_relaxed);
-            thread_context.incrementDropped();
+            if (final || !ThreadContextManager::instance().wakeBackend()) {
+                thread_context.incrementDropped();
+            }
             all_pushed = false;
             continue;
         }
@@ -244,6 +246,19 @@ bool CounterRegistry::pushOwnerSnapshots(uint64_t cycle, std::span<const size_t>
     queue.forceCommitWrite();
     (void)ThreadContextManager::instance().wakeBackend();
     return all_pushed;
+}
+
+bool CounterRegistry::canPushOwnerSnapshots(uint64_t cycle, std::span<const size_t> owner_ids,
+                                            size_t queue_capacity) const noexcept {
+    for (size_t owner : owner_ids) {
+        if (owner >= owner_snapshot_plans_.size()) continue;
+        const auto& plan = owner_snapshot_plans_[owner];
+        if (plan.total_size == 0) continue;
+        const uint64_t prior = plan.last_pushed_cycle->load(std::memory_order_acquire);
+        if (prior != UINT64_MAX && prior >= cycle) continue;
+        if (plan.total_size > queue_capacity) return false;
+    }
+    return true;
 }
 
 uint64_t CounterRegistry::nextOwnerSnapshotCycle(size_t owner_id, uint64_t run_start,

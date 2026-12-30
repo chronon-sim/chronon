@@ -13,6 +13,7 @@
 #include <thread>
 
 #include "ObserveApi.hpp"
+#include "ThreadContext.hpp"
 #include "ThreadContextManager.hpp"
 
 namespace chronon::observe {
@@ -462,6 +463,23 @@ bool ObservationManager::pushPeriodicCounterSnapshots(uint64_t cycle,
                                                       ThreadContext& producer) noexcept {
     if (!periodicCounterSnapshotsEnabled()) return false;
     return counter_registry_.pushOwnerSnapshots(cycle, cluster_ids, producer);
+}
+
+void ObservationManager::verifyPeriodicCounterSnapshotProgress(uint64_t cycle,
+                                                               std::span<const size_t> cluster_ids,
+                                                               ThreadContext& producer) {
+    if (backend_) {
+        backend_->rethrowIfFailed();
+    }
+    const size_t capacity = producer.queue().capacity();
+    if (!counter_registry_.canPushOwnerSnapshots(cycle, cluster_ids, capacity) ||
+        !ThreadContextManager::instance().wakeBackend()) {
+        if (backend_) {
+            backend_->rethrowIfFailed();
+        }
+        throw std::runtime_error("periodic counter snapshot queue exhausted");
+    }
+    ThreadContextManager::instance().helpService();
 }
 
 uint64_t ObservationManager::nextPeriodicCounterCycle(size_t cluster_id, uint64_t run_start,

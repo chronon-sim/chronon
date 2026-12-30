@@ -20,6 +20,7 @@
 #include <limits>
 #include <new>
 #include <string>
+#include <thread>
 #include <unordered_map>
 
 #if defined(__linux__)
@@ -506,8 +507,16 @@ void TickSimulation::executeThreadRunImpl_(size_t thread_idx, uint64_t end_cycle
             // Peers on other workers continue under the usual lookahead rules.
             if (all_done && counter_producer && next_sample != UINT64_MAX &&
                 next_sample == end_cycle) {
-                (void)observe::ObservationManager::instance().pushPeriodicCounterSnapshots(
-                    next_sample, clusters, *counter_producer);
+                auto& manager = observe::ObservationManager::instance();
+                if (!manager.pushPeriodicCounterSnapshots(next_sample, clusters,
+                                                          *counter_producer)) {
+                    if (token.stop_requested()) return;
+                    if (services) services->poll(service_cursor);
+                    manager.verifyPeriodicCounterSnapshotProgress(next_sample, clusters,
+                                                                  *counter_producer);
+                    std::this_thread::yield();
+                    continue;
+                }
                 if (end_cycle == run_end || token.stop_requested()) return;
                 next_sample = detail::nextPeriodicCycle(next_sample, period);
                 end_cycle = std::min(run_end, next_sample);

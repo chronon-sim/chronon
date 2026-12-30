@@ -8,6 +8,35 @@
 
 namespace queue_detail {
 
+#if defined(__SANITIZE_THREAD__)
+inline constexpr bool kThreadSanitizerBuild = true;
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+inline constexpr bool kThreadSanitizerBuild = true;
+#else
+inline constexpr bool kThreadSanitizerBuild = false;
+#endif
+#else
+inline constexpr bool kThreadSanitizerBuild = false;
+#endif
+
+inline constexpr std::memory_order kTsanAcquireOrRelaxed =
+    kThreadSanitizerBuild ? std::memory_order_acquire : std::memory_order_relaxed;
+
+inline void acquirePayloadFence() noexcept {
+#if defined(__SANITIZE_THREAD__)
+    // GCC TSan does not instrument std::atomic_thread_fence (-Wtsan);
+    // TSan builds pair release publications with kTsanAcquireOrRelaxed loads.
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#else
+    std::atomic_thread_fence(std::memory_order_acquire);
+#endif
+#else
+    std::atomic_thread_fence(std::memory_order_acquire);
+#endif
+}
+
 struct PopEvent {
     uint64_t cycle;
     uint64_t arrive_cycle;
@@ -17,9 +46,9 @@ struct PopEvent {
 inline bool hasPublishedHead(uint64_t head, const std::atomic<uint64_t>& published,
                              uint64_t& cached_tail) noexcept {
     if (head < cached_tail) return true;
-    const auto tail = published.load(std::memory_order_relaxed);
+    const auto tail = published.load(kTsanAcquireOrRelaxed);
     if (head == tail) return false;
-    std::atomic_thread_fence(std::memory_order_acquire);
+    acquirePayloadFence();
     cached_tail = tail;
     return true;
 }
@@ -32,13 +61,13 @@ struct PopHistoryWriter {
 
     void record(uint64_t ticket, size_t mask, PopEvent event) const {
         if (ticket - *cached_head > mask) {
-            const auto head = published_head->load(std::memory_order_relaxed);
+            const auto head = published_head->load(kTsanAcquireOrRelaxed);
             if (ticket - head > mask) {
                 overflows->fetch_add(1, std::memory_order_relaxed);
                 std::terminate();
             }
             // Acquire the producer's last read before reusing a history slot.
-            std::atomic_thread_fence(std::memory_order_acquire);
+            acquirePayloadFence();
             *cached_head = head;
         }
         events[ticket & mask] = event;
@@ -117,13 +146,13 @@ public:
         // cached_head_ticket_ is conservative: only refresh the cross-core
         // consumer head when the cached value makes the physical ring full.
         if (tail - cached_head_ticket_ >= usable_capacity_) {
-            const uint64_t head = committedHead_();
+            const uint64_t head = head_ticket_.load(queue_detail::kTsanAcquireOrRelaxed);
             if (tail - head >= usable_capacity_) {
                 return false;
             }
             // Consumer freed at least one slot; acquire so its prior reads of
             // the recycled ring slot happen-before our upcoming write.
-            std::atomic_thread_fence(std::memory_order_acquire);
+            queue_detail::acquirePayloadFence();
             cached_head_ticket_ = head;
         }
 
@@ -214,11 +243,11 @@ public:
 
     std::optional<uint64_t> minArrivalCycle() const override {
         const uint64_t head = consumerHead_();
-        if (head == committedTail_()) {
+        if (head == tail_ticket_.load(queue_detail::kTsanAcquireOrRelaxed)) {
             return std::nullopt;
         }
         // Non-empty: acquire producer writes published before tail_ticket_.
-        std::atomic_thread_fence(std::memory_order_acquire);
+        queue_detail::acquirePayloadFence();
         return buffer_[head & ring_mask_].arrive_cycle;
     }
 
@@ -280,21 +309,22 @@ public:
             // never by neither. Producer owns buffer_ writes, so reading
             // buffer_[head].arrive_cycle needs no acquire on head_ticket_.
             std::optional<uint64_t> min;
-            const uint64_t head = committedHead_();
+            const uint64_t head = head_ticket_.load(queue_detail::kTsanAcquireOrRelaxed);
             if (head != committedTail_()) {
                 min = buffer_[head & ring_mask_].arrive_cycle;
             }
             if (clear_sequence != 0) {
                 // After a clear(), head_ticket_ can advance ahead of
                 // pop_arrival_tail_, so order head before pop_arrival_tail_.
-                std::atomic_thread_fence(std::memory_order_acquire);
+                queue_detail::acquirePayloadFence();
             }
 
             uint64_t pop_head = producer_pop_head_;
             size_t popped_before = popped_before_front_;
             retireAdmissionHistoryBefore_(send_cycle, clear_sequence, pop_head, popped_before);
 
-            const uint64_t arrival_tail = pop_arrival_tail_.load(std::memory_order_relaxed);
+            const uint64_t arrival_tail =
+                pop_arrival_tail_.load(queue_detail::kTsanAcquireOrRelaxed);
             // When tracking admission since construction without a clear, every pop
             // release-stores pop_arrival_tail_ before head_ticket_, so
             // arrival_tail >= head. Observing arrival_tail < head detects load
@@ -303,7 +333,7 @@ public:
                 continue;
             }
             if (pop_head < arrival_tail) {
-                std::atomic_thread_fence(std::memory_order_acquire);
+                queue_detail::acquirePayloadFence();
                 for (uint64_t pos = pop_head; pos < arrival_tail; ++pos) {
                     const PopEvent& event = pop_history_[pos & pop_history_mask_];
                     if (event.cycle == send_cycle &&
@@ -349,24 +379,26 @@ private:
     uint64_t consumerHead_() const noexcept { return committedHead_(); }
 
     uint64_t beginAdmissionRead_() const {
-        uint64_t sequence = clear_sequence_.load(std::memory_order_relaxed);
+        uint64_t sequence = clear_sequence_.load(queue_detail::kTsanAcquireOrRelaxed);
         // Fast path: queue has never been cleared (steady state).
         if (sequence == 0 && producer_clear_sequence_ == 0) [[likely]] {
             return 0;
         }
         while ((sequence & 1U) != 0) {
-            sequence = clear_sequence_.load(std::memory_order_relaxed);
+            sequence = clear_sequence_.load(queue_detail::kTsanAcquireOrRelaxed);
         }
 
         if (sequence != producer_clear_sequence_) {
-            std::atomic_thread_fence(std::memory_order_acquire);
-            const uint64_t discard_before = pop_discard_before_.load(std::memory_order_relaxed);
+            queue_detail::acquirePayloadFence();
+            const uint64_t discard_before =
+                pop_discard_before_.load(queue_detail::kTsanAcquireOrRelaxed);
             const uint64_t next_pop_head = std::max(producer_pop_head_, discard_before);
             if (next_pop_head != producer_pop_head_) {
                 producer_pop_head_ = next_pop_head;
                 pop_history_head_.store(producer_pop_head_, std::memory_order_release);
             }
-            producer_clear_tail_baseline_ = clear_tail_baseline_.load(std::memory_order_relaxed);
+            producer_clear_tail_baseline_ =
+                clear_tail_baseline_.load(queue_detail::kTsanAcquireOrRelaxed);
             popped_before_front_ = 0;
             producer_clear_sequence_ = sequence;
         }
@@ -376,14 +408,15 @@ private:
     void retireAdmissionHistoryBefore_(uint64_t cycle, uint64_t clear_sequence, uint64_t& pop_head,
                                        size_t& popped_before) const {
         if (clear_sequence != 0) {
-            const uint64_t discard_before = pop_discard_before_.load(std::memory_order_relaxed);
+            const uint64_t discard_before =
+                pop_discard_before_.load(queue_detail::kTsanAcquireOrRelaxed);
             pop_head = std::max(pop_head, discard_before);
         }
 
-        const uint64_t credit_tail = pop_credit_tail_.load(std::memory_order_relaxed);
+        const uint64_t credit_tail = pop_credit_tail_.load(queue_detail::kTsanAcquireOrRelaxed);
         if (pop_head < credit_tail) {
             // Acquire consumer PopEvent writes published before pop_credit_tail_.
-            std::atomic_thread_fence(std::memory_order_acquire);
+            queue_detail::acquirePayloadFence();
             while (pop_head < credit_tail) {
                 const PopEvent& event = pop_history_[pop_head & pop_history_mask_];
                 if (event.cycle >= cycle) {

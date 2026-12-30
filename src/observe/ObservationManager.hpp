@@ -156,6 +156,15 @@ public:
     bool pushPeriodicCounterSnapshots(uint64_t cycle, std::span<const size_t> cluster_ids,
                                       ThreadContext& producer) noexcept;
 
+    /**
+     * Validate that a failed periodic snapshot push is transiently waiting on
+     * an active backend consumer rather than permanently blocked.
+     * @throws std::runtime_error if the backend failed, stopped, or any
+     *         unpushed owner snapshot exceeds the producer queue capacity.
+     */
+    void verifyPeriodicCounterSnapshotProgress(uint64_t cycle, std::span<const size_t> cluster_ids,
+                                               ThreadContext& producer);
+
     /// Return the next nominal periodic cycle for a stable scheduler cluster.
     uint64_t nextPeriodicCounterCycle(size_t cluster_id, uint64_t run_start,
                                       uint64_t period) const noexcept;
