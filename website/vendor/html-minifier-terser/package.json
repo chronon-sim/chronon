@@ -1,0 +1,10 @@
+{
+  "name": "html-minifier-terser",
+  "version": "7.2.0-html-minifier.1",
+  "private": true,
+  "description": "CommonJS compatibility bridge routing html-minifier-terser callers to patched html-minifier",
+  "main": "./index.cjs",
+  "dependencies": {
+    "html-minifier": "^5.8.1"
+  }
+}

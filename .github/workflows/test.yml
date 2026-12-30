@@ -18,7 +18,7 @@ jobs:
   # Fast gate: format check (~30s, no build needed)
   # ================================================================
   clang-format:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
     - name: Checkout code
       uses: actions/checkout@v4
@@ -37,7 +37,7 @@ jobs:
   # Core checks: GCC Debug + ASan + TSan (always runs on push and PR)
   # ================================================================
   build-and-test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     strategy:
       matrix:
@@ -112,7 +112,7 @@ jobs:
   # ================================================================
   build-and-test-full:
     if: github.event_name == 'push'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     strategy:
       matrix:
@@ -178,7 +178,7 @@ jobs:
   # Clang builds: runs on both push and PR
   # ================================================================
   build-and-test-clang:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     strategy:
       matrix:
@@ -205,8 +205,9 @@ jobs:
 
     - name: Install dependencies
       run: |
-        wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo apt-key add -
-        sudo add-apt-repository -y "deb http://apt.llvm.org/$(lsb_release -cs)/ llvm-toolchain-$(lsb_release -cs)-20 main"
+        sudo mkdir -p /etc/apt/keyrings
+        wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /etc/apt/keyrings/llvm-snapshot.gpg
+        echo "deb [signed-by=/etc/apt/keyrings/llvm-snapshot.gpg] http://apt.llvm.org/$(lsb_release -cs)/ llvm-toolchain-$(lsb_release -cs)-20 main" | sudo tee /etc/apt/sources.list.d/llvm-20.list > /dev/null
         sudo apt-get update
         sudo apt-get install -y \
           cmake \
@@ -259,7 +260,7 @@ jobs:
   # Static analysis: clang-tidy (always runs on push and PR)
   # ================================================================
   clang-tidy:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
     - name: Checkout code
@@ -296,7 +297,7 @@ jobs:
   # Code coverage (gcov + lcov, always runs on push and PR)
   # ================================================================
   coverage:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
     - name: Checkout code
@@ -396,7 +397,7 @@ jobs:
 
   # Exercise source consumption and a relocated non-default install layout.
   package-consumers:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
     - uses: actions/checkout@v4

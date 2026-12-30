@@ -87,3 +87,80 @@ test('SockJS creates a UUID connection and exchanges messages', {timeout: 5000},
   socket.close();
   await closed;
 });
+
+test('html-minifier-terser bridge minifies HTML for Docusaurus and html-webpack-plugin', async () => {
+  const {getHtmlMinifier} = require('@docusaurus/bundler');
+  const htmlWebpackPluginRequire = createRequire(bundlerRequire.resolve('html-webpack-plugin'));
+  const pluginMinifier = htmlWebpackPluginRequire('html-minifier-terser');
+  const docusaurusMinifier = await getHtmlMinifier({type: 'terser'});
+  const sample =
+    '<!DOCTYPE html><html><head><style type="text/css">body { color: red; }</style>' +
+    '<script type="text/javascript">var value = 1 + 2;</script></head>' +
+    '<body><!-- note --><div class="demo">hello</div></body></html>';
+
+  const {code} = await docusaurusMinifier.minify(sample);
+  assert.equal(code.includes('type="text/javascript"'), false);
+  assert.equal(code.includes('type="text/css"'), false);
+  assert.equal(code.includes('<!-- note -->'), true);
+  assert.equal(code.includes('hello'), true);
+
+  const pluginOutput = await pluginMinifier.minify(sample, {
+    collapseWhitespace: true,
+    removeComments: true,
+    removeScriptTypeAttributes: true,
+    removeStyleLinkTypeAttributes: true,
+    useShortDoctype: true,
+  });
+  assert.equal(pluginOutput.includes('<!-- note -->'), false);
+  assert.equal(pluginOutput.includes('type="text/javascript"'), false);
+  assert.equal(pluginOutput.includes('hello'), true);
+});
+
+test('tinypool preserves workerId and workerData shape used by Docusaurus SSG', async () => {
+  const os = require('node:os');
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const {default: Tinypool} = await import('tinypool');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chronon-tinypool-'));
+  const workerPath = path.join(tmpDir, 'worker.js');
+  fs.writeFileSync(
+    workerPath,
+    [
+      "const {workerData} = require('node:worker_threads');",
+      'module.exports = async (task) => ({',
+      '  workerId: process?.__tinypool_state__?.workerId,',
+      '  params: workerData?.[1]?.params,',
+      '  task,',
+      '});',
+    ].join('\n'),
+  );
+  const pool = new Tinypool({
+    filename: workerPath,
+    minThreads: 1,
+    maxThreads: 1,
+    concurrentTasksPerWorker: 1,
+    runtime: 'worker_threads',
+    isolateWorkers: false,
+    workerData: {params: {marker: 'ssg-ok'}},
+  });
+  try {
+    const result = await pool.run({id: 7});
+    assert.equal(typeof result.workerId, 'number');
+    assert.ok(result.workerId >= 1);
+    assert.deepEqual(result.params, {marker: 'ssg-ok'});
+    assert.deepEqual(result.task, {id: 7});
+  } finally {
+    await pool.destroy();
+    fs.rmSync(tmpDir, {recursive: true, force: true});
+  }
+});
+
+test('cheerio parses and serializes HTML with parse5 8 and tree adapter 8', () => {
+  const presetRequire = createRequire(require.resolve('@docusaurus/preset-classic'));
+  const blogRequire = createRequire(presetRequire.resolve('@docusaurus/plugin-content-blog'));
+  const cheerio = blogRequire('cheerio');
+  const $ = cheerio.load('<article><h1>Chronon</h1><p>ok</p></article>');
+  assert.equal($('h1').text(), 'Chronon');
+  assert.equal($('p').text(), 'ok');
+  assert.equal($.html('article'), '<article><h1>Chronon</h1><p>ok</p></article>');
+});
