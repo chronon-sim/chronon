@@ -126,6 +126,11 @@ public:
     void addPassRule(SourceEnum higher, SourceEnum lower) {
         assert(pass_rule_count_ < MaxPassRules);
         pass_rules_[pass_rule_count_++] = {higher, lower};
+        const auto row = static_cast<uint64_t>(higher);
+        const auto bit = static_cast<uint64_t>(lower);
+        if (row < pass_masks_.size() && bit < 64) {
+            pass_masks_[row] |= (uint64_t{1} << bit);
+        }
     }
 
     /// Dynamic override: when `*cond` is true, `promoted` beats `demoted`.
@@ -253,6 +258,7 @@ private:
 
     std::array<PassRule, MaxPassRules> pass_rules_{};
     std::size_t pass_rule_count_ = 0;
+    std::array<uint64_t, MaxSourcesPerPipe> pass_masks_{};
 
     std::array<DynOverride, MaxDynOverrides> dyn_overrides_{};
     std::size_t dyn_override_count_ = 0;
@@ -359,6 +365,13 @@ private:
     }
 
     bool canPass_(SourceEnum src_higher, SourceEnum src_lower) const {
+        const auto row = static_cast<uint64_t>(src_higher);
+        const auto bit = static_cast<uint64_t>(src_lower);
+        if (row < pass_masks_.size() && bit < 64) {
+            return (pass_masks_[row] & (uint64_t{1} << bit)) != 0;
+        }
+
+        // Sparse enum values can exceed the mask dimensions.
         for (std::size_t i = 0; i < pass_rule_count_; ++i) {
             if (pass_rules_[i].higher == src_higher && pass_rules_[i].lower == src_lower) {
                 return true;

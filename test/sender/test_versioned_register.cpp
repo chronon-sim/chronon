@@ -28,6 +28,34 @@
 
 using namespace chronon::sender;
 
+void test_wraparound_and_reset() {
+    std::cout << "Testing version history across wraparound and reset... ";
+
+    for (uint32_t depth : {2u, 4u, 5u}) {
+        VersionedRegister<uint64_t> reg(0, depth);
+        for (uint64_t value = 1; value <= 3 * depth + 1; ++value) {
+            reg.write(value, 2 * value);
+            assert(reg.readLatest() == value);
+
+            const uint64_t oldest = value < depth ? 0 : value - depth + 1;
+            assert(reg.read(0) == oldest);
+            for (uint64_t retained = oldest; retained <= value; ++retained) {
+                assert(reg.read(2 * retained) == retained);
+                assert(reg.read(2 * retained + 1) == retained);
+            }
+        }
+
+        reg.reset(42);
+        assert(reg.readLatest() == 42);
+        assert(reg.read(0) == 42);
+        reg.write(99, 10);
+        assert(reg.read(9) == 42);
+        assert(reg.read(10) == 99);
+    }
+
+    std::cout << "PASSED\n";
+}
+
 template <typename Derived>
 std::vector<Unit*> asUnits(const std::vector<Derived*>& v) {
     return {v.begin(), v.end()};
@@ -368,8 +396,9 @@ void test_simulation_random_ring() {
 // ---------------------------------------------------------------------------
 
 int main() {
-    std::cout << "=== VersionedRegister Depth Derivation Tests ===\n\n";
+    std::cout << "=== VersionedRegister Tests ===\n\n";
 
+    test_wraparound_and_reset();
     test_depth_ring_uniform();
     test_depth_ring_varying_delay();
     test_depth_chain();
