@@ -274,7 +274,9 @@ private:
 
     template <LogLevel Level, FixedString Fmt, typename... Args>
     void emitLog_(Args&&... args) {
-        if (observe_ctx_ && observe_ctx_->template shouldLog<Level>()) {
+        // The previous event may have left a different cycle in TLS.
+        // Apply temporal filters only after stamping this unit's cycle.
+        if (observe_ctx_ && observe_ctx_->filter().shouldObserve(logLevelToCategory(Level))) {
             observe_ctx_->setCurrentCycleValue(getObserveCycle());
             chronon::observe::log<Level, Fmt>(observe_ctx_, std::forward<Args>(args)...);
         }

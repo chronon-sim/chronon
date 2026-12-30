@@ -13,6 +13,7 @@
 #include <fmt/chrono.h>
 #include <fmt/format.h>
 
+#include <algorithm>
 #include <bit>
 #include <chrono>
 #include <cstring>
@@ -296,6 +297,91 @@ uint64_t ObservationBackend::timelineSlotTrack_(uint32_t track_id, uint16_t slot
     return slot_uuid;
 }
 
+void ObservationBackend::flushTraceCycle_() {
+    if (!text_trace_) return;
+    auto& trace = *text_trace_;
+    // Registration of tracks can race between producers. Use unit names,
+    // never track ids or the order in which workers happened to drain.
+    const auto order = [this](uint16_t id) {
+        return id < source_order_.size() ? source_order_[id] : static_cast<uint32_t>(id);
+    };
+    std::sort(trace.active_sources.begin(), trace.active_sources.end(),
+              [&](auto a, auto b) { return order(a) < order(b); });
+    for (auto id : trace.active_sources) {
+        auto& lines = trace.by_source[id];
+        trace.buffer.append(lines.data(), lines.data() + lines.size());
+        lines.clear();
+    }
+    trace.active_sources.clear();
+    trace.flushIfNeeded();
+}
+
+void ObservationBackend::writeTraceEvent_(
+    const TimelineRecord& rec, const TimelineTrackInfo& track,
+    std::span<const PerfettoTraceWriter::Annotation> annotations) {
+    auto& trace = *text_trace_;
+    const auto source = track.source_id;
+    // Explicit clocks already have a total order by exact time and unit.
+    // Local cycle numbers are not comparable across domains.
+    if (!clockMode()) {
+        if (rec.cycle != trace.cycle) {
+            flushTraceCycle_();
+            trace.cycle = rec.cycle;
+        }
+        if (source >= trace.by_source.size()) trace.by_source.resize(size_t{source} + 1);
+        if (trace.by_source[source].size() == 0) trace.active_sources.push_back(source);
+    }
+    auto& buffer = clockMode() ? trace.buffer : trace.by_source[source];
+    const auto before = buffer.size();
+    auto out = std::back_inserter(buffer);
+    std::string_view unit = "unknown";
+    if (source > 0 && source < source_name_cache_.size()) unit = source_name_cache_[source];
+    // One line per wire record, even for an unnamed span end. All variable
+    // string fields are escaped so a newline cannot masquerade as an event.
+    fmt::format_to(out, "{}\t{:?}\t{:?}\t{}\t{:?}\t", rec.cycle, unit, track.name, rec.slot,
+                   timelineCategoryName_(rec.category_bit));
+    const auto kind = static_cast<TimelineEventKind>(rec.kind);
+    if (kind == TimelineEventKind::PipelineSlice) {
+        if (rec.padding[0] & TIMELINE_FLAG_NAME_HEX)
+            fmt::format_to(out, "pipeline\tid=0x{:x}", rec.payload);
+        else
+            fmt::format_to(out, "pipeline\tid={}", rec.payload);
+    } else {
+        const char* label = kind == TimelineEventKind::SpanBegin ? "begin"
+                            : kind == TimelineEventKind::SpanEnd ? "end"
+                                                                 : "instant";
+        fmt::format_to(out, "{}\t{:?}\tflow={}", label, timelineEventName_(rec.name_id),
+                       rec.payload);
+    }
+    using Kind = PerfettoTraceWriter::Annotation::Kind;
+    for (const auto& arg : annotations) {
+        fmt::format_to(out, "\t{:?}=", arg.name);
+        switch (arg.kind) {
+            case Kind::Uint:
+                fmt::format_to(out, "{}", arg.bits);
+                break;
+            case Kind::Int:
+                fmt::format_to(out, "{}", std::bit_cast<int64_t>(arg.bits));
+                break;
+            case Kind::Bool:
+                fmt::format_to(out, "{}", arg.bits != 0);
+                break;
+            case Kind::Double:
+                fmt::format_to(out, "{}", std::bit_cast<double>(arg.bits));
+                break;
+            case Kind::Pointer:
+                fmt::format_to(out, "0x{:x}", arg.bits);
+                break;
+            case Kind::String:
+                fmt::format_to(out, "{:?}", arg.string);
+                break;
+        }
+    }
+    buffer.push_back('\n');
+    local_bytes_written_ += buffer.size() - before;
+    if (clockMode()) trace.flushIfNeeded();
+}
+
 void ObservationBackend::processTimelineEvent_(const std::byte* data, size_t data_size) {
     if (data_size < sizeof(TimelineRecord)) {
         return;
@@ -307,7 +393,8 @@ void ObservationBackend::processTimelineEvent_(const std::byte* data, size_t dat
         return;
     }
 
-    const auto source = TimelineTrackRegistry::instance().get(rec.track_id).source_id;
+    const auto& track = TimelineTrackRegistry::instance().get(rec.track_id);
+    const auto source = track.source_id;
     const auto* clock = clockMode() ? sourceClock_(source) : nullptr;
     const auto exact_time =
         current_lifecycle_ ? SimTime(current_lifecycle_->numerator, current_lifecycle_->denominator)
@@ -318,11 +405,7 @@ void ObservationBackend::processTimelineEvent_(const std::byte* data, size_t dat
 
     const uint64_t span_key = (static_cast<uint64_t>(rec.track_id) << 16) | rec.slot;
 
-    // Span ends address their begin's track via the open-span table; resolving
-    // the track here would create tracks for orphan ends that get dropped.
     const auto kind = static_cast<TimelineEventKind>(rec.kind);
-    const uint64_t track_uuid =
-        (kind == TimelineEventKind::SpanEnd) ? 0 : timelineSlotTrack_(rec.track_id, rec.slot);
 
     // Decode typed args into writer annotations (keys resolved via registry).
     PerfettoTraceWriter::Annotation annotations[MAX_TIMELINE_ARGS + 5];
@@ -369,6 +452,13 @@ void ObservationBackend::processTimelineEvent_(const std::byte* data, size_t dat
             current_lifecycle_->phase == 1 ? "initialize" : "finalize"};
     }
     const std::span<const PerfettoTraceWriter::Annotation> ann_span(annotations, annotation_count);
+    if (text_trace_) writeTraceEvent_(rec, track, ann_span);
+    if (!perfetto_writer_ || !perfetto_writer_->isOpen()) return;
+
+    // Span ends address their begin's track via the open-span table; resolving
+    // the track here would create tracks for orphan ends that get dropped.
+    const uint64_t track_uuid =
+        (kind == TimelineEventKind::SpanEnd) ? 0 : timelineSlotTrack_(rec.track_id, rec.slot);
 
     switch (kind) {
         case TimelineEventKind::PipelineSlice: {
@@ -493,8 +583,10 @@ void ObservationBackend::reconstructMessageTo_(fmt::memory_buffer& out, const Fo
                 if (arg_index < fmt_info.arg_count && arg_index < MAX_FORMAT_ARGS) {
                     arg_type = fmt_info.arg_types[arg_index];
                 }
+                const size_t bytes = argSize_(arg_type, arg_ptr, arg_end);
+                if (bytes == 0 || bytes > static_cast<size_t>(arg_end - arg_ptr)) return;
                 formatArgToFast_(out, arg_ptr, arg_type, seg.hex);
-                arg_ptr += argSize_(arg_type, arg_ptr, arg_end);
+                arg_ptr += bytes;
                 arg_index++;
             }
         }
@@ -621,6 +713,13 @@ void ObservationBackend::formatArgToFast_(fmt::memory_buffer& out, const std::by
             fmt::format_to(std::back_inserter(out), "0x{:x}", reinterpret_cast<uintptr_t>(val));
             return;
         }
+        case ArgType::SizedString: {
+            uint16_t length;
+            std::memcpy(&length, data, sizeof(length));
+            const char* text = reinterpret_cast<const char*>(data + sizeof(length));
+            out.append(text, text + length);
+            return;
+        }
         case ArgType::String: {
             const char* str = reinterpret_cast<const char*>(data);
             out.append(str, str + std::char_traits<char>::length(str));
@@ -675,6 +774,7 @@ void ObservationBackend::flush_() {
     auto now = std::chrono::steady_clock::now();
     if (now - last_os_flush_time_ >= OS_FLUSH_INTERVAL) {
         if (counter_file_.is_open()) counter_file_.flush();
+        if (text_trace_) text_trace_->flushIfNeeded(true);
         if (default_sink_) default_sink_->osFlush();
         for (auto& [name, sink] : custom_sinks_) {
             sink->osFlush();
@@ -948,6 +1048,37 @@ void ObservationBackend::initializeOutputDir_() {
         std::filesystem::create_directory_symlink(output_dir_.filename(), latest_link, ec);
     }
 
+    const std::string timeline_file =
+        config_.timeline_file.empty() ? std::string("timeline.pftrace") : config_.timeline_file;
+    if (!config_.trace_file.empty()) {
+        // Two independent writers opening the same file would silently
+        // overwrite each other's output. Check before opening either sink.
+        const auto path = (output_dir_ / config_.trace_file).lexically_normal();
+        // The run's "latest" symlink can also name a sink which has not
+        // been created yet. Resolve its parent before comparing filenames.
+        const auto resolved = std::filesystem::weakly_canonical(path);
+        auto conflicts = [&](const std::string& name) {
+            if (name.empty()) return false;
+            const auto other = output_dir_ / name;
+            std::error_code ec;
+            return resolved == std::filesystem::weakly_canonical(other) ||
+                   std::filesystem::equivalent(path, other, ec);
+        };
+        if (conflicts("events.log") || conflicts(config_.debug_file) ||
+            conflicts(config_.info_file) || conflicts(config_.warn_file) ||
+            conflicts(config_.error_file) ||
+            (config_.enable_counter_csv && conflicts("counters.csv")) ||
+            (config_.timeline_enabled && conflicts(timeline_file))) {
+            throw std::invalid_argument("Text trace conflicts with another output: " +
+                                        path.string());
+        }
+        text_trace_ = std::make_unique<TextTraceSink>();
+        text_trace_->path = path;
+        text_trace_->file.open(path);
+        text_trace_->check();
+        text_trace_->buffer.reserve(TEXT_BUFFER_FLUSH_SIZE * 2);
+    }
+
     if (config_.enable_counter_csv && config_.counter_csv_format == CounterCsvFormat::Long) {
         counter_file_.open(output_dir_ / "counters.csv");
         counter_file_ << (clockMode() ? "time_num,time_den,sample,unit,counter_name,value\n"
@@ -966,8 +1097,6 @@ void ObservationBackend::initializeOutputDir_() {
         open_spans_.clear();
         timeline_max_cycle_ = 0;
         sim_process_uuid_ = 0;
-        const std::string timeline_file =
-            config_.timeline_file.empty() ? std::string("timeline.pftrace") : config_.timeline_file;
         PerfettoTraceWriter::Options writer_options;
         writer_options.compress = config_.timeline_compress;
         if (perfetto_writer_->open(output_dir_ / timeline_file, writer_options)) {

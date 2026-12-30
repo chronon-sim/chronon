@@ -48,6 +48,7 @@ enum class ArgType : uint8_t {
     Pointer,
     String,
     Bool,
+    SizedString,  ///< uint16_t byte count followed by the exact bytes.
 };
 
 constexpr size_t MAX_FORMAT_ARGS = 8;
@@ -290,6 +291,14 @@ struct ArgTypeOf<const char*> {
 template <>
 struct ArgTypeOf<char*> {
     static constexpr ArgType value = ArgType::String;
+};
+template <>
+struct ArgTypeOf<std::string> {
+    static constexpr ArgType value = ArgType::SizedString;
+};
+template <>
+struct ArgTypeOf<std::string_view> {
+    static constexpr ArgType value = ArgType::SizedString;
 };
 template <typename T>
 struct ArgTypeOf<T*> {

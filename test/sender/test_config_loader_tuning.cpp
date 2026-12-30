@@ -99,6 +99,8 @@ void test_scheduler_timeline_cpu_time_parse() {
     auto config = loader.loadFromString(R"yaml(
 simulation:
   observation:
+    logging:
+      trace: {enabled: true, text: true, file: pipeline.log}
     timeline:
       scheduler:
         enabled: true
@@ -107,6 +109,8 @@ simulation:
 )yaml");
 
     CHECK(config.timeline_trace.enabled);
+    const auto& trace = config.observation.value().unified_logging.trace_channel;
+    CHECK(trace.enabled && trace.text && trace.file == "pipeline.log");
     CHECK(config.timeline_trace.trace_thread_cpu_time);
     CHECK(config.timeline_trace.min_duration_ns == 100);
 

@@ -566,6 +566,69 @@ std::vector<uint64_t> readCounterColumn(const std::filesystem::path& csv,
     return values;
 }
 
+void verify_idle_and_active_owner_samples(unsigned hw) {
+    if (hw < 2) return;
+    struct Actor final : TickableUnit, observe::ObservableUnit {
+        using TickableUnit::TickableUnit;
+        std::optional<observe::CounterId> ticks;
+        void tick() override {
+            if (ticks) observationContext()->count(*ticks);
+        }
+    };
+
+    namespace fs = std::filesystem;
+    const auto output = fs::temp_directory_path() / "chronon-periodic-idle-active";
+    auto& manager = observe::ObservationManager::instance();
+    manager.reset();
+    auto observation = observationConfig(output, true, 2);
+    observation.service_buffer_bytes = 65536;
+    manager.initialize(observation);
+    {
+        TickSimulationConfig cfg;
+        cfg.num_threads = 2;
+        cfg.enable_dynamic_rebalance = false;
+        cfg.max_lookahead_cycles = 200;
+        cfg.initial_partition_sync_cost_ns = 0;
+        TickSimulation sim(cfg);
+        std::array<Actor*, 4> actors{};
+        for (size_t i = 0; i < actors.size(); ++i) {
+            auto* actor = actors[i] = sim.createUnit<Actor>("actor" + std::to_string(i));
+            actor->setObservationContext(manager.createContextForUnit(
+                actor->name(), [actor] { return actor->localCycle(); }));
+        }
+        sim.initialize();
+        check(sim.useParallelExecution(), "mixed activity uses static epoch-free execution");
+
+        // Observe two owners sharing one worker to isolate its publication order.
+        // A single idle hop across all samples would enqueue 84,000 bytes,
+        // forcing the 64 KiB reorder arena to flush half-filled CSV rows.
+        std::array<std::vector<Actor*>, 2> workers;
+        for (auto* actor : actors) workers.at(sim.assignedThread(actor)).push_back(actor);
+        const auto& pair = workers[0].size() >= 2 ? workers[0] : workers[1];
+        pair[0]->sleepForever();
+        for (auto* actor : {pair[0], pair[1]}) {
+            auto& counters = actor->observationContext()->counters();
+            actor->ticks = counters.addCounter("ticks");
+            for (int i = 1; i < 100; ++i) counters.addCounter("other" + std::to_string(i));
+        }
+        manager.reregisterAllCounters();
+        manager.startBackend();
+        check(sim.run(200) == 200, "mixed activity reaches its exact sample boundary");
+        manager.stopBackend();
+
+        const auto csv = manager.backend()->outputDir() / "counters.csv";
+        std::set<uint64_t> boundaries;
+        for (uint64_t cycle = 2; cycle <= 200; cycle += 2) boundaries.insert(cycle);
+        check(readCounterCycles(csv) == boundaries, "all nominal sample cycles reach the CSV");
+        check(readCounterColumn(csv, pair[0]->name() + ".ticks") == std::vector<uint64_t>(100, 0),
+              "idle owner contributes one value per boundary");
+        check(readCounterColumn(csv, pair[1]->name() + ".ticks") == std::vector<uint64_t>(100, 2),
+              "active owner contributes two ticks per boundary");
+    }
+    manager.reset();
+    fs::remove_all(output);
+}
+
 void verify_remaining_schedulers_use_spsc_periodic_snapshots(unsigned hw) {
     namespace fs = std::filesystem;
     struct Mode {
@@ -938,6 +1001,7 @@ int main() {
     verify_run_until_termination_uses_epoch_free(hw);
     verify_run_until_termination_default_max_after_warmup(hw);
     verify_run_until_termination_accounts_nonzero_worker(hw);
+    verify_idle_and_active_owner_samples(hw);
     verify_remaining_schedulers_use_spsc_periodic_snapshots(hw);
     verify_epoch_free_pushes_periodic_snapshots_without_reentry(hw, false);
     verify_epoch_free_pushes_periodic_snapshots_without_reentry(hw, true);

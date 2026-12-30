@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -27,6 +28,7 @@
 #include "observe/ObservableUnit.hpp"
 #include "observe/ObservationBackend.hpp"
 #include "observe/ObservationContext.hpp"
+#include "observe/ObservationManager.hpp"
 #include "observe/ObservationQueue.hpp"
 #include "observe/ObserveApi.hpp"
 #include "observe/ThreadContextManager.hpp"
@@ -608,6 +610,7 @@ void test_pipeline_track_ordering() {
 
     std::filesystem::path timeline = backend.outputDir() / "timeline.pftrace";
     backend.stop();
+    CHECK(!std::filesystem::exists(backend.outputDir() / "trace.log"));
 
     DecodedTrace trace = decodeFile(timeline);
 
@@ -631,6 +634,64 @@ void test_pipeline_track_ordering() {
     CHECK(bp1_events[2].flow_ids == std::vector<uint64_t>{0});
 
     std::filesystem::remove_all(out_dir);
+    std::cout << "PASSED\n";
+}
+
+void test_text_trace() {
+    std::cout << "Testing deterministic text traces with and without Perfetto... ";
+    auto& manager = ObservationManager::instance();
+    for (bool perfetto : {false, true}) {
+        ObservationYAMLConfig config;
+        config.enabled = true;
+        config.output_dir = perfetto ? "/tmp/chronon_dual_trace" : "/tmp/chronon_text_trace";
+        config.timeline.enabled = perfetto;
+        auto& channel = config.unified_logging.trace_channel;
+        channel.enabled = true;
+        channel.text = true;
+        if (perfetto) channel.file = "custom.log";
+        std::filesystem::remove_all(config.output_dir);
+        manager.initialize(config);
+        {
+            TestUnit fetch, decode;
+            fetch.setObservationContext(manager.createContextForUnit("fetch", [] { return 0; }));
+            decode.setObservationContext(manager.createContextForUnit("decode", [] { return 0; }));
+            manager.startBackend();
+            CHECK(manager.timelineEnabled() == perfetto);
+            // The same events arrive in a different order between runs. Both
+            // outputs must preserve the two decode events in producer order.
+            fetch.cycle = decode.cycle = 7;
+            const auto bp = [&] { fetch.pipeStageHex<"BP0">(1, LANE_CAT, 0x8000); };
+            if (!perfetto) bp();
+            decode.pipeStage<2, "DEC">(LANE_CAT, 90,
+                                       arg<"pc">(reinterpret_cast<const void*>(0x8000)),
+                                       arg<"val">(UINT64_MAX));
+            if (perfetto) bp();
+            decode.pipeStage<2, "DEC">(LANE_CAT, 83, arg<"x">(-12));
+            fetch.cycle = 8;
+            CHECK(fetch.mshr.begin(3, LANE_CAT, "miss"_ev, flow(90), arg<"hit">(false)));
+            fetch.cycle = 9;
+            CHECK(fetch.port.instant(0, LANE_CAT, "data"_ev, arg<"ratio">(1.25),
+                                     arg<"text">(std::string_view("a\tb\nc"))));
+            fetch.cycle = 10;
+            CHECK(fetch.mshr.end(3));
+            manager.stopBackend();
+        }
+        const auto dir = manager.backend()->outputDir();
+        manager.shutdown();
+        CHECK(std::filesystem::exists(dir / "timeline.pftrace") == perfetto);
+        std::ifstream trace(dir / channel.file);
+        const std::string content{std::istreambuf_iterator<char>(trace), {}};
+        CHECK(content ==
+              "7\t\"decode\"\t\"pipe 2 stage DEC\"\t0\t\"lane_cat\"\tpipeline\tid=90"
+              "\t\"pc\"=0x8000\t\"val\"=18446744073709551615\n"
+              "7\t\"decode\"\t\"pipe 2 stage DEC\"\t0\t\"lane_cat\"\tpipeline\tid=83\t\"x\"=-12\n"
+              "7\t\"fetch\"\t\"pipe 1 stage BP0\"\t0\t\"lane_cat\"\tpipeline\tid=0x8000\n"
+              "8\t\"fetch\"\t\"mshr\"\t3\t\"lane_cat\"\tbegin\t\"miss\"\tflow=90\t\"hit\"=false\n"
+              "9\t\"fetch\"\t\"port\"\t0\t\"lane_cat\"\tinstant\t\"data\"\tflow=0"
+              "\t\"ratio\"=1.25\t\"text\"=\"a\\tb\\nc\"\n"
+              "10\t\"fetch\"\t\"mshr\"\t3\t\"timeline\"\tend\t\"\"\tflow=0\n");
+        std::filesystem::remove_all(config.output_dir);
+    }
     std::cout << "PASSED\n";
 }
 
@@ -817,6 +878,7 @@ int main() {
     test_temporal_filter_span_semantics();
     test_timeline_observe_convenience_api();
     test_pipeline_track_ordering();
+    test_text_trace();
     test_disabled_pipeline_skips_track_registration();
     test_timeline_event_producer_gate();
     test_lookahead_commit_rollback();

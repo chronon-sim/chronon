@@ -400,10 +400,18 @@ void TickSimulation::executeThreadRunImpl_(size_t thread_idx, uint64_t end_cycle
     size_t service_cursor = thread_idx + epoch_free_run_count_;
     uint64_t service_sequence = 0;
     observe::ThreadContext* counter_producer = nullptr;
-    uint64_t next_counter_cycle = UINT64_MAX;
+    const uint64_t run_end = end_cycle;
+    uint64_t next_sample = UINT64_MAX;
     if constexpr (PushPeriodicCounters) {
-        counter_producer = observe::ObservationManager::instance().periodicCounterProducer();
-        next_counter_cycle = detail::nextPeriodicCycle(run_start, period);
+        auto& manager = observe::ObservationManager::instance();
+        counter_producer = manager.periodicCounterProducer();
+        for (size_t cluster : clusters) {
+            next_sample =
+                std::min(next_sample, manager.nextPeriodicCounterCycle(cluster, run_start, period));
+        }
+        // Limit this worker only. An idle cluster must not fill its SPSC
+        // queue with future samples ahead of an active peer on this worker.
+        end_cycle = std::min(run_end, next_sample);
     }
 
     while (true) {
@@ -494,26 +502,18 @@ void TickSimulation::executeThreadRunImpl_(size_t thread_idx, uint64_t end_cycle
         }
 
         if constexpr (PushPeriodicCounters) {
-            // One predictable check per worker sweep, never per counter
-            // increment. The first owned cluster is the sampling clock; other
-            // clusters may differ by up to the configured lookahead window.
-            if (counter_producer && next_counter_cycle <= end_cycle && !clusters.empty()) {
-                const uint64_t observed =
-                    thread_progress_array_[clusters.front()].completed_cycle.load(
-                        std::memory_order_relaxed);
-                while (OBSERVE_UNLIKELY(observed >= next_counter_cycle &&
-                                        next_counter_cycle <= end_cycle)) {
-                    const bool pushed =
-                        observe::ObservationManager::instance().pushPeriodicCounterSnapshots(
-                            next_counter_cycle, clusters, *counter_producer);
-                    if (!pushed) break;
-                    const uint64_t prior_cycle = next_counter_cycle;
-                    next_counter_cycle = detail::nextPeriodicCycle(next_counter_cycle, period);
-                    if (next_counter_cycle <= prior_cycle) break;
-                }
+            // All local clusters have reached the same exclusive frontier.
+            // Peers on other workers continue under the usual lookahead rules.
+            if (all_done && counter_producer && next_sample != UINT64_MAX &&
+                next_sample == end_cycle) {
+                (void)observe::ObservationManager::instance().pushPeriodicCounterSnapshots(
+                    next_sample, clusters, *counter_producer);
+                if (end_cycle == run_end || token.stop_requested()) return;
+                next_sample = detail::nextPeriodicCycle(next_sample, period);
+                end_cycle = std::min(run_end, next_sample);
+                continue;
             }
         }
-
         if (all_done || token.stop_requested()) return;
         if (made_progress) {
             // A worker advancing one cluster while another is stuck at the

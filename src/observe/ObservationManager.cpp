@@ -128,6 +128,10 @@ void ObservationManager::initializeLocked_(const ObservationYAMLConfig& config) 
     backend_config.info_file = ul.info_channel.file;
     backend_config.warn_file = ul.warn_channel.file;
     backend_config.error_file = ul.error_channel.file;
+    if (ul.enabled && ul.trace_channel.enabled && ul.trace_channel.text) {
+        backend_config.trace_file =
+            ul.trace_channel.file.empty() ? "trace.log" : ul.trace_channel.file;
+    }
 
     backend_config.timeline_enabled = config.timeline.enabled;
     backend_config.timeline_file = config.timeline.file;
@@ -171,7 +175,10 @@ void ObservationManager::applyConfigToContext(ObservationContext& ctx,
 
     ctx.setCountersEnabled(counters_config.enabled);
     ctx.setTraceChannelEnabled(unified_config.enabled && unified_config.trace_channel.enabled);
-    ctx.setTimelineEventsEnabled(config_.timeline.enabled);
+    const auto& logging = config_.unified_logging;
+    ctx.setTimelineEventsEnabled(
+        config_.timeline.enabled ||
+        (logging.enabled && logging.trace_channel.enabled && logging.trace_channel.text));
     configureUnified(ctx, unified_config);
 }
 

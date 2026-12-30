@@ -406,7 +406,7 @@ private:
      * logging:
      *   enabled: true
      *   debug:  { enabled: true }
-     *   trace:  { enabled: true }   # gates events written to timeline.pftrace
+     *   trace:  { enabled: true, text: true, file: trace.log }
      *   info:   { enabled: true }
      *   warn:   { enabled: true }
      *   error:  { enabled: true }
@@ -473,6 +473,8 @@ private:
     }
 
         LOAD_IF_PRESENT(node, config, enabled);
+        LOAD_IF_PRESENT(node, config, text);
+        LOAD_IF_PRESENT(node, config, file);
 #undef LOAD_IF_PRESENT
 
         if (node["backpressure"]) {

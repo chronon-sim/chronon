@@ -106,10 +106,6 @@ void TickSimulation::initialize() {
                 }
             }
         }
-        if (observe_ctx_) {
-            observe_ctx_->enableCategory(observe::category::LOG_INFO);
-            observe_ctx_->enableCategory(observe::category::LOG_WARN);
-        }
     }
 
     termination_ctrl_.setStopSource(&*stop_source_);

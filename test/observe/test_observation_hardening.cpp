@@ -16,6 +16,7 @@
 #include <iostream>
 #include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -103,6 +104,52 @@ ObservationYAMLConfig makeEnabledConfig(const std::string& output_dir) {
     cfg.counters.csv_output = false;
     cfg.unified_logging.enabled = false;
     return cfg;
+}
+
+void test_structured_log_boundaries() {
+    struct LogUnit final : ObservableUnit {
+        uint64_t cycle = 0;
+        uint64_t getObserveCycle() const noexcept override { return cycle; }
+    } unit;
+
+    auto& manager = ObservationManager::instance();
+    manager.reset();
+    auto cfg = makeEnabledConfig("/tmp/chronon_structured_log_boundaries");
+    cfg.timeline.enabled = false;
+    cfg.unified_logging.enabled = true;
+    cfg.unified_logging.temporal = {TemporalFilter::range(0, 0), TemporalFilter::range(2, 2)};
+    manager.initialize(cfg);
+    auto* ctx = manager.createContextForUnit("logger", [&] { return unit.cycle; });
+    unit.setObservationContext(ctx);
+    ctx->clearCycleOverride();
+    manager.startBackend();
+    const auto path = manager.backend()->outputDir() / "events.log";
+
+    // The first record would wrap a uint16_t size to zero. The next one
+    // exceeds both the argument metadata and the old size cache.
+    unit.info<"{}">(std::string(65502, 'x'));
+    CHECK(unit.channelStats<ObservationChannel::Info>().dropped == 1);
+    const std::string s("a\0b", 3);
+    unit.info<"{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}">(s, s, s, s, s, s, s, s, s, s, s, s, s, s, s, s,
+                                                    s);
+    CHECK(unit.channelStats<ObservationChannel::Info>().dropped == 2);
+    for (; unit.cycle < 3; ++unit.cycle) {
+        unit.info<"{} {} {} {} {}">(s, std::string_view(s), std::string_view{}, "end", unit.cycle);
+    }
+    CHECK(unit.channelStats<ObservationChannel::Info>().emitted == 2);
+    ctx->clearCycleOverride();
+    manager.stopBackend();
+    unit.setObservationContext(nullptr);
+    manager.reset();
+
+    std::ifstream input(path, std::ios::binary);
+    std::string line;
+    for (const auto* cycle : {"0", "2"}) {
+        CHECK(static_cast<bool>(std::getline(input, line)));
+        CHECK(line.ends_with(s + " " + s + "  end " + cycle));
+    }
+    CHECK(!std::getline(input, line));
+    std::filesystem::remove_all(cfg.output_dir);
 }
 
 void test_reinitialize_without_deadlock() {
@@ -957,6 +1004,7 @@ void test_pipeline_slice_name_cache_is_bounded() {
 int main() {
     std::cout << "=== Observation Hardening Tests ===\n\n";
 
+    test_structured_log_boundaries();
     test_reinitialize_without_deadlock();
     test_source_registry_freezes_after_backend_start();
     test_timeline_disabled_config_disables_producer();

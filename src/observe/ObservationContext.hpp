@@ -152,9 +152,15 @@ public:
     template <LogLevel Level, typename... Args>
     [[gnu::always_inline]] void log(FormatId fmt_id, Args&&... args) noexcept {
         if (shouldLog<Level>()) {
-            emitEvent<log_level_channel_v<Level>>(ObservationQueue::EventType::LOG_EVENT,
-                                                  logLevelToCategory(Level), fmt_id,
-                                                  std::forward<Args>(args)...);
+            static_assert(MAX_FORMAT_ARGS <= SizeCacheVector::MAX_CACHED);
+            if constexpr (sizeof...(Args) > MAX_FORMAT_ARGS) {
+                // The format table has no type information for additional arguments.
+                stats_.recordDrop<log_level_channel_v<Level>>();
+            } else {
+                emitEvent<log_level_channel_v<Level>>(ObservationQueue::EventType::LOG_EVENT,
+                                                      logLevelToCategory(Level), fmt_id,
+                                                      std::forward<Args>(args)...);
+            }
         }
     }
 
@@ -519,6 +525,9 @@ private:
      */
     template <ObservationChannel Ch>
     std::byte* acquireQueueSpace_(ThreadContext* ctx, size_t aligned_size) noexcept {
+        // SPSC storage can exceed the 16-bit record size. Never publish a
+        // wrapped size, which would desynchronize the reader and its drain.
+        if (aligned_size > UINT16_MAX) return nullptr;
         auto* ptr = ctx->queue().prepareWrite(aligned_size);
         if (OBSERVE_LIKELY(ptr != nullptr)) {
             return ptr;
@@ -573,9 +582,7 @@ private:
             return len;
         } else if constexpr (std::is_same_v<std::decay_t<T>, std::string> ||
                              std::is_same_v<std::decay_t<T>, std::string_view>) {
-            size_t len = arg.size() + 1;
-            cache.push(len);
-            return len;
+            return sizeof(uint16_t) + arg.size();
         } else {
             return sizeof(T);
         }
@@ -591,10 +598,10 @@ private:
             return len;
         } else if constexpr (std::is_same_v<std::decay_t<T>, std::string> ||
                              std::is_same_v<std::decay_t<T>, std::string_view>) {
-            size_t len = cache.pop();
-            std::memcpy(dest, arg.data(), len - 1);
-            dest[len - 1] = std::byte{0};
-            return len;
+            const auto len = static_cast<uint16_t>(arg.size());
+            std::memcpy(dest, &len, sizeof(len));
+            if (len) std::memcpy(dest + sizeof(len), arg.data(), len);
+            return sizeof(len) + len;
         } else {
             std::memcpy(dest, &arg, sizeof(T));
             return sizeof(T);
@@ -671,7 +678,8 @@ private:
             // Speculative lookahead buffer; rollback discards events emitted while running ahead.
             SizeCacheVector cache;
             cache.clear();
-            const size_t args_size = (argSizeAndCache(cache, args) + ...);
+            size_t args_size = 0;
+            ((args_size += argSizeAndCache(cache, args)), ...);
 
             const size_t payload_size = sizeof(StructuredRecord) + args_size;
             size_t total_size = 0;
@@ -709,7 +717,8 @@ private:
 
             SizeCacheVector& cache = ctx->sizeCache();
             cache.clear();
-            const size_t args_size = (argSizeAndCache(cache, args) + ...);
+            size_t args_size = 0;
+            ((args_size += argSizeAndCache(cache, args)), ...);
 
             const size_t record_size =
                 sizeof(ObservationQueue::RecordHeader) + sizeof(StructuredRecord) + args_size;
