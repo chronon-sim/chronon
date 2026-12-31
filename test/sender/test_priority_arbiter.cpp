@@ -245,6 +245,38 @@ TEST(bank_conflict_pass_rules) {
     PASS("bank_conflict_pass_rules");
 }
 
+TEST(dense_and_sparse_pass_rules) {
+    enum class Source : uint8_t { A, B, C, LastBit = 63, Sparse = 64 };
+    PriorityArbiter<Source, 2> arb;
+    arb.setBankConflictFn([](uint64_t a, uint64_t b) { return a == b; });
+    arb.addPassRule(Source::A, Source::B);
+    arb.addPassRule(Source::A, Source::LastBit);
+    arb.addPassRule(Source::B, Source::Sparse);
+    arb.addPassRule(Source::Sparse, Source::C);
+
+    auto canPass = [&](Source higher, Source lower) {
+        arb.clearRequests();
+        arb.setOccupied(0, 0x100, higher);
+        arb.setPipePriority(1, {lower});
+        arb.addRequest(1, {lower, 0, 0x100, true});
+        return arb.arbitrate()[1].valid;
+    };
+
+    // Multiple bits in one row survive clearRequests() and remain directional.
+    CHECK(canPass(Source::A, Source::B));
+    CHECK(canPass(Source::A, Source::LastBit));
+    CHECK(!canPass(Source::A, Source::C));
+    CHECK(!canPass(Source::B, Source::A));
+
+    // Exercise the rule list for an out-of-range bit and row independently.
+    CHECK(canPass(Source::B, Source::Sparse));
+    CHECK(!canPass(Source::A, Source::Sparse));
+    CHECK(canPass(Source::Sparse, Source::C));
+    CHECK(!canPass(Source::Sparse, Source::B));
+
+    PASS("dense_and_sparse_pass_rules");
+}
+
 TEST(dynamic_override) {
     bool rst_priority = false;
 

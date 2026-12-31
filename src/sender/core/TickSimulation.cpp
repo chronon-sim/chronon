@@ -18,6 +18,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unordered_map>
 
 #include "../../observe/ObservableUnit.hpp"
@@ -105,10 +106,6 @@ void TickSimulation::initialize() {
                     context->setClockLifecycle(SimTime{}, 1);
                 }
             }
-        }
-        if (observe_ctx_) {
-            observe_ctx_->enableCategory(observe::category::LOG_INFO);
-            observe_ctx_->enableCategory(observe::category::LOG_WARN);
         }
     }
 
@@ -409,8 +406,15 @@ uint64_t TickSimulation::runSequentialImpl_(uint64_t num_cycles) {
                 if (counter_producer && next_counter_cycle <= run_target &&
                     completed_cycle >= next_counter_cycle) {
                     auto& obs_mgr = observe::ObservationManager::instance();
-                    (void)obs_mgr.pushPeriodicCounterSnapshots(
-                        next_counter_cycle, counter_owner_ids_, *counter_producer);
+                    while (!obs_mgr.pushPeriodicCounterSnapshots(
+                        next_counter_cycle, counter_owner_ids_, *counter_producer)) {
+                        if (services) {
+                            services->poll(service_cursor);
+                        }
+                        obs_mgr.verifyPeriodicCounterSnapshotProgress(
+                            next_counter_cycle, counter_owner_ids_, *counter_producer);
+                        std::this_thread::yield();
+                    }
                     next_counter_cycle =
                         detail::nextPeriodicCycle(completed_cycle, obs_mgr.periodicDumpCycles());
                 }

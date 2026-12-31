@@ -370,23 +370,30 @@ public:
                    : std::nullopt;
     }
 
-    size_t capacity() const { return queue_->capacity(); }
-    size_t storageCapacity() const noexcept { return queue_->storageCapacity(); }
+    size_t capacity() const {
+        return withQueue_([](const auto& queue) { return queue.capacity(); });
+    }
+    size_t storageCapacity() const noexcept {
+        return withQueue_([](const auto& queue) { return queue.storageCapacity(); });
+    }
     size_t configuredCapacity() const noexcept { return capacity_; }
     QueueDepth queueDepth() const noexcept { return {capacity_}; }
-    size_t available() const { return queue_->available(); }
+    size_t available() const {
+        return withQueue_([](const auto& queue) { return queue.available(); });
+    }
     size_t admissionOccupancy(uint64_t send_cycle) const {
-        return queue_->admissionOccupancy(send_cycle);
+        return withQueue_([&](const auto& queue) { return queue.admissionOccupancy(send_cycle); });
     }
     std::optional<uint64_t> admissionMinArrivalCycle(uint64_t send_cycle) const {
-        return queue_->admissionMinArrivalCycle(send_cycle);
+        return withQueue_(
+            [&](const auto& queue) { return queue.admissionMinArrivalCycle(send_cycle); });
     }
 
     void setCapacity(size_t capacity) {
         // Configuration-time operation. Multi-producer mode rejects a change
         // while either ingress or the shared FIFO contains data so no payload
         // can be silently displaced.
-        queue_->setCapacity(capacity);
+        withQueue_([&](auto& queue) { queue.setCapacity(capacity); });
         capacity_ = capacity;
         invalidatePortConfiguration_();
         registerCyclePreparationIfBounded_();
@@ -453,7 +460,7 @@ public:
             throw std::logic_error("shared broadcast requires copy-constructible payloads");
         } else {
             if (!shared_broadcast_queue_raw_) {
-                if (queue_->size() != 0 || !mpsc_connections_.empty()) {
+                if (queuedMessageCount() != 0 || !mpsc_connections_.empty()) {
                     throw std::logic_error("cannot enable shared broadcast on a non-empty InPort");
                 }
                 auto adapter = std::make_unique<detail::SharedBroadcastQueueAdapter<T>>();
@@ -480,7 +487,8 @@ public:
 
     [[nodiscard]] bool transparentBroadcastEligible() const noexcept {
         if constexpr (!std::is_copy_constructible_v<T>) return false;
-        return capacity_ == UNLIMITED_CAPACITY && queue_->size() == 0 && mpsc_connections_.empty();
+        return capacity_ == UNLIMITED_CAPACITY && queuedMessageCount() == 0 &&
+               mpsc_connections_.empty();
     }
 
     /// Resolve one producer completed_cycle atomic per MPSC connection (by the
@@ -530,42 +538,17 @@ public:
      * @param current_cycle The current simulation cycle
      * @return The message if available, std::nullopt otherwise
      */
-    std::optional<T> tryReceive(uint64_t current_cycle) {
-        if constexpr (std::is_copy_constructible_v<T>) {
-            if (shared_broadcast_queue_raw_) {
-                if (selective_flush_state_.empty()) {
-                    return shared_broadcast_queue_raw_->tryPopData(current_cycle);
-                }
-                while (auto message = shared_broadcast_queue_raw_->tryPop(current_cycle)) {
-                    const bool rejected = isReceiverCanceled_(*message);
-                    retireSelectiveFlushesAtFront_(*shared_broadcast_queue_raw_, current_cycle);
-                    if (!rejected) return std::move(message->data);
-                }
-                retireSelectiveFlushesAtFront_(*shared_broadcast_queue_raw_, current_cycle);
-                return std::nullopt;
-            }
-        }
+    inline std::optional<T> tryReceive(uint64_t current_cycle) {
+        // A pending selective flush needs retirement even on an empty read.
+        std::optional<T> result;
         if (selective_flush_state_.empty()) [[likely]] {
             if (direct_spsc_queue_raw_) {
-                while (true) {
-                    StoredMessage* message = direct_spsc_queue_raw_->peekReady(current_cycle);
-                    if (!message) return std::nullopt;
-                    if (detail::isCanceled(*message)) {
-                        direct_spsc_queue_raw_->consumePeeked(current_cycle);
-                        continue;
-                    }
-                    std::optional<T> result{std::in_place, std::move(message->data)};
-                    direct_spsc_queue_raw_->consumePeeked(current_cycle);
-                    return result;
-                }
+                tryReceiveDirectInto_(current_cycle, result);
+                return result;
             }
-            if (multi_producer_queue_raw_) {
-                return tryReceiveUnfilteredFromConsumableQueue_(*multi_producer_queue_raw_,
-                                                                current_cycle);
-            }
-            if (!queue_->hasReady(current_cycle)) return std::nullopt;
         }
-        return tryReceiveFiltered(current_cycle, [](const T&) noexcept { return true; });
+        tryReceiveInto_(current_cycle, result);
+        return result;
     }
 
     /// Receive at the owning unit's current local cycle, just as send() does.
@@ -583,20 +566,9 @@ public:
         requires std::predicate<Filter&, const T&> &&
                  std::is_nothrow_invocable_r_v<bool, Filter&, const T&>
     std::optional<T> tryReceiveFiltered(uint64_t current_cycle, Filter&& filter) {
-        if constexpr (std::is_copy_constructible_v<T>) {
-            if (shared_broadcast_queue_raw_) {
-                return tryReceiveFromSharedQueue_(current_cycle, filter);
-            }
-        }
-        if (direct_spsc_queue_raw_) {
-            return tryReceiveFromConsumableQueue_(*direct_spsc_queue_raw_, current_cycle, filter);
-        }
-        if (multi_producer_queue_raw_) {
-            return tryReceiveFromConsumableQueue_(*multi_producer_queue_raw_, current_cycle,
-                                                  filter);
-        }
-
-        return tryReceiveFromQueue_(*queue_, current_cycle, filter);
+        std::optional<T> result;
+        tryReceiveFilteredInto_(current_cycle, filter, result);
+        return result;
     }
 
     template <typename Filter>
@@ -613,7 +585,7 @@ public:
      * @return Vector of all ready messages
      */
     std::vector<T> receiveAll(uint64_t current_cycle) {
-        popAllReadyInto_(drain_scratch_, current_cycle);
+        popAllFromActiveBackendInto_(drain_scratch_, current_cycle);
         std::vector<T> result;
         result.reserve(drain_scratch_.size());
         for (auto& msg : drain_scratch_) {
@@ -621,7 +593,7 @@ public:
                 result.push_back(std::move(msg.data));
             }
         }
-        if (!drain_scratch_.empty()) retireSelectiveFlushesAfterDrain_(current_cycle);
+        if (!drain_scratch_.empty()) retireSelectiveFlushesAtFront_(current_cycle);
         return result;
     }
 
@@ -635,21 +607,20 @@ public:
      * drains its port), so the buffers need no synchronization.
      */
     const std::vector<T>& receiveAllBuffered(uint64_t current_cycle) {
-        popAllReadyInto_(drain_scratch_, current_cycle);
+        popAllFromActiveBackendInto_(drain_scratch_, current_cycle);
         recv_scratch_.clear();
         for (auto& msg : drain_scratch_) {
             if (!detail::isCanceled(msg) && !isReceiverCanceled_(msg)) {
                 recv_scratch_.push_back(std::move(msg.data));
             }
         }
-        if (!drain_scratch_.empty()) retireSelectiveFlushesAfterDrain_(current_cycle);
+        if (!drain_scratch_.empty()) retireSelectiveFlushesAtFront_(current_cycle);
         return recv_scratch_;
     }
     const std::vector<T>& receiveAllBuffered() { return receiveAllBuffered(getCurrentCycle()); }
 
     bool hasData(uint64_t current_cycle) const {
-        return shared_broadcast_queue_raw_ ? shared_broadcast_queue_raw_->hasReady(current_cycle)
-                                           : queue_->hasReady(current_cycle);
+        return withQueue_([&](const auto& queue) { return queue.hasReady(current_cycle); });
     }
 
     /// True if messages are ready at the owning Unit's current local cycle.
@@ -657,12 +628,11 @@ public:
 
     /// Earliest arrival cycle of pending or staged messages, used for lookahead.
     std::optional<uint64_t> minArrivalCycle() const override {
-        return shared_broadcast_queue_raw_ ? shared_broadcast_queue_raw_->minArrivalCycle()
-                                           : queue_->minArrivalCycle();
+        return withQueue_([](const auto& queue) { return queue.minArrivalCycle(); });
     }
 
     size_t queuedMessageCount() const {
-        return shared_broadcast_queue_raw_ ? shared_broadcast_queue_raw_->size() : queue_->size();
+        return withQueue_([](const auto& queue) { return queue.size(); });
     }
 
     /**
@@ -690,11 +660,7 @@ public:
 
     /// Drop all queued messages (including future arrivals).
     void flush() {
-        if (shared_broadcast_queue_raw_) {
-            shared_broadcast_queue_raw_->clear();
-        } else {
-            queue_->clear();
-        }
+        withQueue_([](auto& queue) { queue.clear(); });
     }
 
     /**
@@ -821,16 +787,75 @@ private:
         return static_cast<uint64_t>(std::invoke(KeyFn, data));
     }
 
-    template <typename Filter>
-    [[gnu::always_inline]] inline std::optional<T> tryReceiveFromSharedQueue_(
-        uint64_t current_cycle, Filter& filter) {
-        return tryReceiveFromConsumableQueue_(*shared_broadcast_queue_raw_, current_cycle, filter);
+    // Keep other backends and filtering out of the inline direct receive path.
+    [[gnu::noinline]] void tryReceiveInto_(uint64_t current_cycle, std::optional<T>& result) {
+        if (!selective_flush_state_.empty()) [[unlikely]] {
+            tryReceiveSelectiveFlushInto_(current_cycle, result);
+            return;
+        }
+        if (multi_producer_queue_raw_) {
+            tryReceiveMpscInto_(current_cycle, result);
+            return;
+        }
+        if constexpr (std::is_copy_constructible_v<T>) {
+            if (shared_broadcast_queue_raw_) {
+                tryReceiveSharedBroadcastInto_(current_cycle, result);
+                return;
+            }
+        }
+        tryReceiveGenericInto_(current_cycle, result);
     }
+
+    [[gnu::noinline]] void tryReceiveMpscInto_(uint64_t current_cycle, std::optional<T>& result) {
+        auto visit = [&result](StoredMessage& msg) {
+            if (!detail::isCanceled(msg)) {
+                result.emplace(std::move(msg.data));
+            }
+        };
+        while (consumeReady_(*multi_producer_queue_raw_, current_cycle, visit)) {
+            if (result) return;
+        }
+    }
+
+    [[gnu::noinline]] void tryReceiveSharedBroadcastInto_(uint64_t current_cycle,
+                                                          std::optional<T>& result) {
+        if (auto data = shared_broadcast_queue_raw_->tryPopData(current_cycle)) {
+            result.emplace(std::move(*data));
+        }
+    }
+
+    [[gnu::noinline]] void tryReceiveGenericInto_(uint64_t current_cycle,
+                                                  std::optional<T>& result) {
+        if (!queue_->hasReady(current_cycle)) return;
+        while (auto msg = queue_->tryPop(current_cycle)) {
+            if (!detail::isCanceled(*msg)) {
+                result.emplace(std::move(msg->data));
+                return;
+            }
+        }
+    }
+
+    [[gnu::noinline]] void tryReceiveSelectiveFlushInto_(uint64_t current_cycle,
+                                                         std::optional<T>& result) {
+        auto accept_all = [](const T&) noexcept { return true; };
+        tryReceiveFilteredInto_(current_cycle, accept_all, result);
+    }
+
+    template <typename Filter>
+    void tryReceiveFilteredInto_(uint64_t current_cycle, Filter& filter, std::optional<T>& result) {
+        withQueue_([&]<typename Queue>(Queue& queue) {
+            if constexpr (std::is_same_v<Queue, IMessageQueue<StoredMessage>>) {
+                tryReceiveFromQueueInto_(queue, current_cycle, filter, result);
+            } else {
+                tryReceiveFromConsumableQueueInto_(queue, current_cycle, filter, result);
+            }
+        });
+    }
+
     template <typename Queue, typename Filter>
-    std::optional<T> tryReceiveFromConsumableQueue_(Queue& queue, uint64_t current_cycle,
-                                                    Filter& filter) {
+    void tryReceiveFromConsumableQueueInto_(Queue& queue, uint64_t current_cycle, Filter& filter,
+                                            std::optional<T>& result) {
         while (true) {
-            std::optional<T> result;
             auto visit = [&](StoredMessage& msg) {
                 if (isSenderCanceledByQueue_<Queue>(msg) || isReceiverCanceled_(msg) ||
                     !std::invoke(filter, std::as_const(msg.data))) {
@@ -839,28 +864,23 @@ private:
                 result.emplace(std::move(msg.data));
             };
             const bool consumed = consumeReady_(queue, current_cycle, visit);
-            if (!consumed) {
-                retireSelectiveFlushesAtFront_(queue, current_cycle);
-                return std::nullopt;
-            }
-            retireSelectiveFlushesAtFront_(queue, current_cycle);
-            if (result) return result;
+            retireSelectiveFlushesAtFront_(current_cycle);
+            if (!consumed || result) return;
         }
     }
 
-    template <typename Queue>
-    [[gnu::always_inline]] inline std::optional<T> tryReceiveUnfilteredFromConsumableQueue_(
-        Queue& queue, uint64_t current_cycle) {
+    [[gnu::always_inline]] inline void tryReceiveDirectInto_(uint64_t current_cycle,
+                                                             std::optional<T>& result) {
         while (true) {
-            std::optional<T> result;
-            auto visit = [&](StoredMessage& msg) {
-                if (!isSenderCanceledByQueue_<Queue>(msg)) {
-                    result.emplace(std::move(msg.data));
-                }
-            };
-            const bool consumed = consumeReady_(queue, current_cycle, visit);
-            if (!consumed) return std::nullopt;
-            if (result) return result;
+            StoredMessage* message = direct_spsc_queue_raw_->peekReady(current_cycle);
+            if (!message) return;
+            if (detail::isCanceled(*message)) {
+                direct_spsc_queue_raw_->consumePeeked(current_cycle);
+                continue;
+            }
+            result.emplace(std::move(message->data));
+            direct_spsc_queue_raw_->consumePeeked(current_cycle);
+            return;
         }
     }
 
@@ -876,58 +896,50 @@ private:
     }
 
     template <typename Queue, typename Filter>
-    std::optional<T> tryReceiveFromQueue_(Queue& queue, uint64_t current_cycle, Filter& filter) {
+    void tryReceiveFromQueueInto_(Queue& queue, uint64_t current_cycle, Filter& filter,
+                                  std::optional<T>& result) {
         while (true) {
             auto msg = queue.tryPop(current_cycle);
             if (!msg.has_value()) {
-                retireSelectiveFlushesAtFront_(queue, current_cycle);
-                return std::nullopt;
+                retireSelectiveFlushesAtFront_(current_cycle);
+                return;
             }
             const bool rejected = detail::isCanceled(*msg) || isReceiverCanceled_(*msg) ||
                                   !std::invoke(filter, std::as_const(msg->data));
-            retireSelectiveFlushesAtFront_(queue, current_cycle);
+            retireSelectiveFlushesAtFront_(current_cycle);
             if (!rejected) {
-                return std::move(msg->data);
-            }
-        }
-    }
-
-    void popAllReadyInto_(std::vector<StoredMessage>& out, uint64_t current_cycle) {
-        if constexpr (std::is_copy_constructible_v<T>) {
-            if (shared_broadcast_queue_raw_) {
-                shared_broadcast_queue_raw_->popAllInto(out, current_cycle);
+                result.emplace(std::move(msg->data));
                 return;
             }
         }
-        if (multi_producer_queue_raw_) {
-            out.clear();
-            auto visit = [&out](StoredMessage& message) { out.push_back(std::move(message)); };
-            while (consumeReady_(*multi_producer_queue_raw_, current_cycle, visit)) {
+    }
+
+    void popAllFromActiveBackendInto_(std::vector<StoredMessage>& out, uint64_t current_cycle) {
+        withQueue_([&]<typename Queue>(Queue& queue) {
+            if constexpr (std::is_same_v<Queue, MultiProducerQueueAdapter<StoredMessage>>) {
+                out.clear();
+                auto visit = [&out](StoredMessage& message) { out.push_back(std::move(message)); };
+                while (consumeReady_(queue, current_cycle, visit)) {
+                }
+            } else {
+                queue.popAllInto(out, current_cycle);
             }
+        });
+    }
+
+    void retireSelectiveFlushesAtFront_(uint64_t drained_through_cycle) noexcept {
+        if (selective_flush_state_.empty()) [[likely]]
             return;
-        }
-        queue_->popAllInto(out, current_cycle);
+        retireSelectiveFlushesAtFrontSlow_(drained_through_cycle);
     }
 
-    void retireSelectiveFlushesAfterDrain_(uint64_t current_cycle) noexcept {
-        if (selective_flush_state_.empty()) return;
-        if (shared_broadcast_queue_raw_) {
-            retireSelectiveFlushesAtFront_(*shared_broadcast_queue_raw_, current_cycle);
-        } else {
-            retireSelectiveFlushesAtFront_(*queue_, current_cycle);
-        }
-    }
-
-    template <typename Queue>
-    void retireSelectiveFlushesAtFront_(const Queue& queue,
-                                        uint64_t drained_through_cycle) noexcept {
-        if (selective_flush_state_.empty()) return;
-        auto front_arrival = queue.minArrivalCycle();
+    [[gnu::noinline]] void retireSelectiveFlushesAtFrontSlow_(
+        uint64_t drained_through_cycle) noexcept {
         const uint64_t empty_frontier =
             drained_through_cycle == std::numeric_limits<uint64_t>::max()
                 ? drained_through_cycle
                 : drained_through_cycle + 1;
-        uint64_t retirement_frontier = front_arrival.value_or(empty_frontier);
+        uint64_t retirement_frontier = InPort::minArrivalCycle().value_or(empty_frontier);
         if (!selective_flush_state_.hasRetirementCandidate(retirement_frontier,
                                                            max_incoming_delay_))
             return;
@@ -938,8 +950,7 @@ private:
             // completed_cycle. Re-read the frontier after acquiring progress
             // so an old arrival published between the first head read and the
             // progress read cannot hide behind a stale future head.
-            front_arrival = queue.minArrivalCycle();
-            retirement_frontier = front_arrival.value_or(empty_frontier);
+            retirement_frontier = InPort::minArrivalCycle().value_or(empty_frontier);
         }
         selective_flush_state_.retireBeforeArrival(retirement_frontier, max_incoming_delay_,
                                                    producer_progress_floor);
@@ -969,7 +980,8 @@ private:
         }
         FlushRange range =
             FlushRange::outsideInclusive(uint64_t{0}, std::numeric_limits<uint64_t>::max());
-        for (const auto& predicate : selective_flush_state_.slots) {
+        for (size_t i = 0; i < selective_flush_state_.active_slot_count(); ++i) {
+            const auto& predicate = selective_flush_state_.predicate(i);
             if (predicate.flush_cycle == cycle && predicate.key_extractor == extractor) {
                 range = predicate.keep_range;
                 break;
@@ -983,14 +995,25 @@ private:
                      selective_flush_state_.active_slot_count(), selective_flush_state_.high_water);
     }
 
+    // The raw pointers are mutually exclusive and refer to final adapters.
+    // Keep the concrete type through the operation, including on the flush path.
+    template <typename Operation>
+    [[gnu::always_inline]] inline decltype(auto) withQueue_(Operation op) const {
+        if (direct_spsc_queue_raw_) return op(*direct_spsc_queue_raw_);
+        if (multi_producer_queue_raw_) return op(*multi_producer_queue_raw_);
+        if (shared_broadcast_queue_raw_) return op(*shared_broadcast_queue_raw_);
+        return op(*queue_);
+    }
+
     /// Effective backpressure bound = user-set capacity, but never larger
     /// than the underlying ring's physical capacity (overflow protection).
     /// UNLIMITED_CAPACITY means the user opted out of model-side backpressure.
     size_t effectiveCapacity_() const noexcept {
+        const size_t queue_cap = capacity();
         if (capacity_ == UNLIMITED_CAPACITY) {
-            return queue_->capacity();
+            return queue_cap;
         }
-        return std::min(capacity_, queue_->capacity());
+        return std::min(capacity_, queue_cap);
     }
 
     bool enqueueStored_(StoredMessage msg, uint64_t arrive_cycle) {
@@ -1000,14 +1023,23 @@ private:
             return true;
         }
 
-        if (direct_spsc_queue_raw_) {
-            return direct_spsc_queue_raw_->pushDirect(std::move(msg), arrive_cycle);
-        }
-        return queue_->push(std::move(msg), arrive_cycle);
+        return withQueue_([&]<typename Queue>(Queue& queue) {
+            if constexpr (std::is_same_v<Queue, DirectSPSCQueueAdapter<StoredMessage>>) {
+                return queue.pushDirect(std::move(msg), arrive_cycle);
+            } else {
+                return queue.push(std::move(msg), arrive_cycle);
+            }
+        });
     }
 
     [[nodiscard]] bool isReceiverCanceled_(const StoredMessage& msg) noexcept {
-        if (selective_flush_state_.empty()) return false;
+        if (selective_flush_state_.empty()) [[likely]]
+            return false;
+        return isReceiverCanceledSlow_(msg);
+    }
+
+    [[gnu::noinline]] [[nodiscard]] bool isReceiverCanceledSlow_(
+        const StoredMessage& msg) noexcept {
         const bool cancel = selective_flush_state_.shouldCancel(msg);
         if (stageTraceEnabled_() && stageTracePortMatches_(name_)) {
             std::fprintf(stderr, "[STAGE] check port=%s enq_cyc=%lu result=%s live=%zu\n",

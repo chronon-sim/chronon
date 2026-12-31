@@ -30,6 +30,7 @@
 #include <numeric>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -37,6 +38,7 @@
 #include "observe/EventCounter.hpp"
 #include "observe/ObservationManager.hpp"
 #include "observe/ObservationYAMLConfig.hpp"
+#include "observe/ThreadContextManager.hpp"
 #include "sender/core/TickSimulation.hpp"
 #include "sender/core/TickableUnit.hpp"
 
@@ -566,6 +568,69 @@ std::vector<uint64_t> readCounterColumn(const std::filesystem::path& csv,
     return values;
 }
 
+void verify_idle_and_active_owner_samples(unsigned hw) {
+    if (hw < 2) return;
+    struct Actor final : TickableUnit, observe::ObservableUnit {
+        using TickableUnit::TickableUnit;
+        std::optional<observe::CounterId> ticks;
+        void tick() override {
+            if (ticks) observationContext()->count(*ticks);
+        }
+    };
+
+    namespace fs = std::filesystem;
+    const auto output = fs::temp_directory_path() / "chronon-periodic-idle-active";
+    auto& manager = observe::ObservationManager::instance();
+    manager.reset();
+    auto observation = observationConfig(output, true, 2);
+    observation.service_buffer_bytes = 65536;
+    manager.initialize(observation);
+    {
+        TickSimulationConfig cfg;
+        cfg.num_threads = 2;
+        cfg.enable_dynamic_rebalance = false;
+        cfg.max_lookahead_cycles = 200;
+        cfg.initial_partition_sync_cost_ns = 0;
+        TickSimulation sim(cfg);
+        std::array<Actor*, 4> actors{};
+        for (size_t i = 0; i < actors.size(); ++i) {
+            auto* actor = actors[i] = sim.createUnit<Actor>("actor" + std::to_string(i));
+            actor->setObservationContext(manager.createContextForUnit(
+                actor->name(), [actor] { return actor->localCycle(); }));
+        }
+        sim.initialize();
+        check(sim.useParallelExecution(), "mixed activity uses static epoch-free execution");
+
+        // Observe two owners sharing one worker to isolate its publication order.
+        // A single idle hop across all samples would enqueue 84,000 bytes,
+        // forcing the 64 KiB reorder arena to flush half-filled CSV rows.
+        std::array<std::vector<Actor*>, 2> workers;
+        for (auto* actor : actors) workers.at(sim.assignedThread(actor)).push_back(actor);
+        const auto& pair = workers[0].size() >= 2 ? workers[0] : workers[1];
+        pair[0]->sleepForever();
+        for (auto* actor : {pair[0], pair[1]}) {
+            auto& counters = actor->observationContext()->counters();
+            actor->ticks = counters.addCounter("ticks");
+            for (int i = 1; i < 100; ++i) counters.addCounter("other" + std::to_string(i));
+        }
+        manager.reregisterAllCounters();
+        manager.startBackend();
+        check(sim.run(200) == 200, "mixed activity reaches its exact sample boundary");
+        manager.stopBackend();
+
+        const auto csv = manager.backend()->outputDir() / "counters.csv";
+        std::set<uint64_t> boundaries;
+        for (uint64_t cycle = 2; cycle <= 200; cycle += 2) boundaries.insert(cycle);
+        check(readCounterCycles(csv) == boundaries, "all nominal sample cycles reach the CSV");
+        check(readCounterColumn(csv, pair[0]->name() + ".ticks") == std::vector<uint64_t>(100, 0),
+              "idle owner contributes one value per boundary");
+        check(readCounterColumn(csv, pair[1]->name() + ".ticks") == std::vector<uint64_t>(100, 2),
+              "active owner contributes two ticks per boundary");
+    }
+    manager.reset();
+    fs::remove_all(output);
+}
+
 void verify_remaining_schedulers_use_spsc_periodic_snapshots(unsigned hw) {
     namespace fs = std::filesystem;
     struct Mode {
@@ -915,14 +980,214 @@ void verify_final_snapshot_survives_worker_termination(unsigned hw) {
     fs::remove_all(output);
 }
 
+void verify_periodic_snapshots_retry_under_congestion(unsigned hw) {
+    struct NoisyActor final : TickableUnit, observe::ObservableUnit {
+        using TickableUnit::TickableUnit;
+        std::optional<observe::CounterId> ticks;
+        void tick() override {
+            if (ticks) observationContext()->count(*ticks);
+            for (int i = 0; i < 4; ++i) {
+                info<"periodic congestion padding payload for retry validation">();
+            }
+        }
+    };
+
+    struct Mode {
+        const char* name;
+        bool parallel;
+        bool dynamic_rebalance;
+    };
+    const std::array modes{
+        Mode{"sequential", false, false},
+        Mode{"epoch-free-static", hw >= 2, false},
+        Mode{"epoch-free-dynamic", hw >= 2, true},
+    };
+
+    namespace fs = std::filesystem;
+    for (const auto& mode : modes) {
+        if (mode.dynamic_rebalance && !mode.parallel) continue;
+        const auto output =
+            fs::temp_directory_path() / (std::string("chronon-periodic-retry-") + mode.name);
+        fs::remove_all(output);
+
+        auto& manager = observe::ObservationManager::instance();
+        manager.reset();
+        auto obs_cfg = observationConfig(output, true, 2);
+        obs_cfg.queue_capacity = 4096;
+        obs_cfg.unified_logging.enabled = true;
+        obs_cfg.unified_logging.info_channel.enabled = true;
+        obs_cfg.backpressure = observe::BackpressurePolicy::SpinWait;
+        manager.initialize(obs_cfg);
+        const uint64_t dropped_before =
+            observe::ThreadContextManager::instance().totalDroppedCount();
+
+        {
+            TickSimulationConfig cfg;
+            cfg.num_threads = mode.parallel ? 2 : 1;
+            cfg.enable_parallel = mode.parallel;
+            cfg.enable_lookahead = true;
+            cfg.enable_epoch_free_lookahead = true;
+            cfg.enable_dynamic_rebalance = mode.dynamic_rebalance;
+            cfg.max_lookahead_cycles = 64;
+            cfg.initial_partition_sync_cost_ns = 0.0;
+            TickSimulation sim(cfg);
+
+            std::vector<NoisyActor*> actors;
+            const size_t actor_count = mode.parallel ? 4 : 1;
+            for (size_t i = 0; i < actor_count; ++i) {
+                auto* actor = sim.createUnit<NoisyActor>("noisy" + std::to_string(i));
+                actor->setObservationContext(manager.createContextForUnit(
+                    actor->name(), [actor]() noexcept { return actor->localCycle(); }));
+                actors.push_back(actor);
+            }
+            sim.initialize();
+            check(sim.useParallelExecution() == mode.parallel,
+                  std::string(mode.name) + " congestion retry selected expected scheduler");
+
+            for (auto* actor : actors) {
+                auto& counters = actor->observationContext()->counters();
+                actor->ticks = counters.addCounter("ticks");
+                for (int i = 1; i < 80; ++i) {
+                    counters.addCounter("pad" + std::to_string(i));
+                }
+            }
+            manager.reregisterAllCounters();
+            manager.startBackend();
+
+            constexpr uint64_t cycles = 200;
+            check(sim.run(cycles) == cycles,
+                  std::string(mode.name) + " congestion retry completed all cycles");
+            if (mode.parallel) {
+                check(sim.epochFreeRunCount() > 0,
+                      std::string(mode.name) + " congestion retry used epoch-free execution");
+            }
+            manager.stopBackend();
+
+            const auto csv = manager.backend()->outputDir() / "counters.csv";
+            std::set<uint64_t> expected_cycles;
+            for (uint64_t c = 2; c <= cycles; c += 2) {
+                expected_cycles.insert(c);
+            }
+            check(readCounterCycles(csv) == expected_cycles,
+                  std::string(mode.name) + " congestion retry emits every nominal boundary");
+            for (auto* actor : actors) {
+                check(readCounterColumn(csv, actor->name() + ".ticks") ==
+                          std::vector<uint64_t>(cycles / 2, 2),
+                      std::string(mode.name) +
+                          " congestion retry preserves per-interval delta for " + actor->name());
+            }
+            check(observe::ThreadContextManager::instance().totalDroppedCount() == dropped_before,
+                  std::string(mode.name) + " congestion retry records no false drops");
+        }
+
+        manager.reset();
+        fs::remove_all(output);
+    }
+}
+
+void verify_periodic_snapshots_exhausted_throws(unsigned hw) {
+    struct HeavyActor final : TickableUnit, observe::ObservableUnit {
+        using TickableUnit::TickableUnit;
+        void tick() override {}
+    };
+
+    struct Mode {
+        const char* name;
+        bool parallel;
+        bool dynamic_rebalance;
+    };
+    const std::array modes{
+        Mode{"sequential", false, false},
+        Mode{"epoch-free-static", hw >= 2, false},
+        Mode{"epoch-free-dynamic", hw >= 2, true},
+    };
+
+    namespace fs = std::filesystem;
+    for (const auto& mode : modes) {
+        if (mode.dynamic_rebalance && !mode.parallel) continue;
+        const auto output =
+            fs::temp_directory_path() / (std::string("chronon-periodic-exhausted-") + mode.name);
+        fs::remove_all(output);
+
+        auto& manager = observe::ObservationManager::instance();
+        manager.reset();
+        auto obs_cfg = observationConfig(output, true, 2);
+        obs_cfg.queue_capacity = 4096;
+        manager.initialize(obs_cfg);
+
+        {
+            TickSimulationConfig cfg;
+            cfg.num_threads = mode.parallel ? 2 : 1;
+            cfg.enable_parallel = mode.parallel;
+            cfg.enable_lookahead = true;
+            cfg.enable_epoch_free_lookahead = true;
+            cfg.enable_dynamic_rebalance = mode.dynamic_rebalance;
+            cfg.max_lookahead_cycles = 16;
+            cfg.initial_partition_sync_cost_ns = 0.0;
+            TickSimulation sim(cfg);
+
+            std::vector<HeavyActor*> actors;
+            const size_t actor_count = mode.parallel ? 4 : 1;
+            for (size_t i = 0; i < actor_count; ++i) {
+                auto* actor = sim.createUnit<HeavyActor>("heavy" + std::to_string(i));
+                actor->setObservationContext(manager.createContextForUnit(
+                    actor->name(), [actor]() noexcept { return actor->localCycle(); }));
+                actors.push_back(actor);
+            }
+            sim.initialize();
+            check(sim.useParallelExecution() == mode.parallel,
+                  std::string(mode.name) + " exhaustion selected expected scheduler");
+
+            auto& counters = actors.front()->observationContext()->counters();
+            for (int i = 0; i < 520; ++i) {
+                counters.addCounter("c" + std::to_string(i));
+            }
+            manager.reregisterAllCounters();
+            manager.startBackend();
+
+            bool threw_expected = false;
+            try {
+                (void)sim.run(4);
+            } catch (const std::runtime_error& err) {
+                threw_expected =
+                    std::string(err.what()).find("periodic counter snapshot queue exhausted") !=
+                    std::string::npos;
+            }
+            check(threw_expected,
+                  std::string(mode.name) + " oversize periodic snapshot throws queue exhausted");
+            manager.stopBackend();
+        }
+
+        manager.reset();
+        fs::remove_all(output);
+    }
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     std::cout << "=== Epoch-free lookahead determinism test ===\n";
-    const uint64_t cycles = 1500;
     unsigned hw = std::thread::hardware_concurrency();
     if (hw == 0) hw = 2;
     std::cout << "  (hardware_concurrency = " << hw << ")\n";
+
+    if (argc >= 2) {
+        const std::string mode = argv[1];
+        if (mode == "retry") {
+            verify_periodic_snapshots_retry_under_congestion(hw);
+            std::cout << "\n=== Results: " << g_pass << " passed, " << g_fail << " failed ===\n";
+            return g_fail == 0 ? 0 : 1;
+        }
+        if (mode == "exhausted") {
+            verify_periodic_snapshots_exhausted_throws(hw);
+            std::cout << "\n=== Results: " << g_pass << " passed, " << g_fail << " failed ===\n";
+            return g_fail == 0 ? 0 : 1;
+        }
+        std::cerr << "Unknown mode: " << mode << "\n";
+        return 2;
+    }
+
+    const uint64_t cycles = 1500;
 
     verify(1, 1, cycles, hw);
     verify(1, 3, cycles, hw);
@@ -938,6 +1203,7 @@ int main() {
     verify_run_until_termination_uses_epoch_free(hw);
     verify_run_until_termination_default_max_after_warmup(hw);
     verify_run_until_termination_accounts_nonzero_worker(hw);
+    verify_idle_and_active_owner_samples(hw);
     verify_remaining_schedulers_use_spsc_periodic_snapshots(hw);
     verify_epoch_free_pushes_periodic_snapshots_without_reentry(hw, false);
     verify_epoch_free_pushes_periodic_snapshots_without_reentry(hw, true);

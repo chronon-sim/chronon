@@ -73,6 +73,9 @@ public:
                             bool final = false, bool after_edge = false,
                             bool post_finalize = false) noexcept;
 
+    [[nodiscard]] bool canPushOwnerSnapshots(uint64_t cycle, std::span<const size_t> owner_ids,
+                                             size_t queue_capacity) const noexcept;
+
     /**
      * Return the next nominal periodic cycle for one stable scheduler owner.
      *

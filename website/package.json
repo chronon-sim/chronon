@@ -16,33 +16,53 @@
     "test:dependencies": "node --test test/dependencies.test.cjs"
   },
   "dependencies": {
-    "@docusaurus/core": "3.10.1",
-    "@docusaurus/preset-classic": "3.10.1",
+    "@docusaurus/core": "3.10.2",
+    "@docusaurus/preset-classic": "3.10.2",
     "@mdx-js/react": "^3.0.0",
     "clsx": "^2.0.0",
-    "docusaurus-plugin-llms": "^0.4.0",
+    "docusaurus-plugin-llms": "^0.7.0",
     "prism-react-renderer": "^2.3.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "wavedrom": "^3.6.1"
   },
   "devDependencies": {
-    "@docusaurus/module-type-aliases": "3.10.1",
-    "@docusaurus/tsconfig": "3.10.1",
-    "@docusaurus/types": "3.10.1",
+    "@docusaurus/module-type-aliases": "3.10.2",
+    "@docusaurus/tsconfig": "3.10.2",
+    "@docusaurus/types": "3.10.2",
     "@types/react": "^19.0.0",
+    "domutils": "file:./vendor/domutils",
+    "html-minifier-terser": "file:./vendor/html-minifier-terser",
     "typescript": "~6.0.2"
   },
   "overrides": {
+    "cheerio": {
+      "domutils": "$domutils"
+    },
+    "cheerio-select": {
+      "domutils": "$domutils"
+    },
     "copy-webpack-plugin": {
-      "serialize-javascript": "^7.1.1"
+      "serialize-javascript": "^7.1.7"
     },
     "css-minimizer-webpack-plugin": {
-      "serialize-javascript": "^7.1.1"
+      "serialize-javascript": "^7.1.7"
     },
+    "css-select": {
+      "domutils": "$domutils"
+    },
+    "css-what": "^8.1.0",
+    "html-minifier-terser": "$html-minifier-terser",
+    "htmlparser2": {
+      "domutils": "$domutils"
+    },
+    "parse5": "^8.1.1",
+    "parse5-htmlparser2-tree-adapter": "^8.0.2",
     "sockjs": {
-      "uuid": "^11.1.1"
-    }
+      "uuid": "^11.1.1",
+      "websocket-driver": "^0.8.3"
+    },
+    "tinypool": "^2.2.0"
   },
   "browserslist": {
     "production": [
@@ -57,6 +77,6 @@
     ]
   },
   "engines": {
-    "node": ">=20.0"
+    "node": ">=22.13"
   }
 }

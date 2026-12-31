@@ -30,6 +30,11 @@ struct InPortSelectiveFlushTestAccess {
     static size_t activePredicateCount(const InPort<T>& port) noexcept {
         return port.selective_flush_state_.active_slot_count();
     }
+
+    template <typename T>
+    static size_t overflowCapacity(const InPort<T>& port) noexcept {
+        return port.selective_flush_state_.overflow.capacity();
+    }
 };
 
 }  // namespace chronon::sender
@@ -159,6 +164,42 @@ void verifyOverlapIsMonotonicAndOrderIndependent() {
     const std::vector<uint64_t> expected{2, 3, 4, 0};
     require(runOverlapCase(true) == expected, "lower-first overlap changed keep intersection");
     require(runOverlapCase(false) == expected, "upper-first overlap changed keep intersection");
+}
+
+void verifyInlinePredicateOverflowAndRetirement() {
+    ManualUnit producer("producer");
+    ManualUnit consumer("consumer");
+    OutPort<TaggedMessage> out{&producer, "out", 4};
+    InPort<TaggedMessage> in{&consumer, "in", 8};
+    out.connect(&in, 8)->optimizeForSPSC();
+
+    for (uint64_t cycle = 1; cycle <= 4; ++cycle) {
+        consumer.setCycle(cycle);
+        in.flush<&TaggedMessage::keyOf>(FlushRange::youngerThan(uint64_t{10}));
+    }
+    require(InPortSelectiveFlushTestAccess::activePredicateCount(in) == 4,
+            "distinct flush cycles should occupy four slots");
+    require(InPortSelectiveFlushTestAccess::overflowCapacity(in) == 0,
+            "four predicates allocated overflow storage");
+
+    producer.setCycle(4);
+    for (uint64_t key = 4; key <= 6; ++key) {
+        require(out.send(TaggedMessage{.key = key}), "failed to seed overflow case");
+    }
+    consumer.setCycle(5);
+    in.flush<&TaggedMessage::keyOf>(FlushRange::olderThan(uint64_t{5}));
+    in.flush<&TaggedMessage::keyOf>(FlushRange::youngerThan(uint64_t{5}));
+    require(InPortSelectiveFlushTestAccess::activePredicateCount(in) == 5,
+            "same-cycle predicates should intersect in overflow storage");
+
+    // The head arrives at 12. Only the cycle-5 predicate can still affect it.
+    require(!in.tryReceive(5), "future head arrived early");
+    require(InPortSelectiveFlushTestAccess::activePredicateCount(in) == 1,
+            "wrong predicate count after compacting overflow into inline storage");
+    const auto kept = in.tryReceive(12);
+    require(kept && kept->key == 5 && !in.tryReceive(12), "compaction lost the intersected range");
+    require(InPortSelectiveFlushTestAccess::activePredicateCount(in) == 0,
+            "compacted predicate survived the final drain");
 }
 
 void verifyPredicateRetiresWhenDrainEmptiesQueue() {
@@ -569,6 +610,7 @@ int main() {
         std::cout << "=== Selective FlushRange contract ===\n";
         verifyFullWidthBoundariesAndPolicyParity();
         verifyOverlapIsMonotonicAndOrderIndependent();
+        verifyInlinePredicateOverflowAndRetirement();
         verifyPredicateRetiresWhenDrainEmptiesQueue();
         verifyPredicateRetiresWhenQueueIsAlreadyEmpty();
         verifyHeterogeneousDelayMpscRetirement();

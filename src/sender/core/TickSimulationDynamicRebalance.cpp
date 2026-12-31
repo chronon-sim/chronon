@@ -380,6 +380,14 @@ void TickSimulation::executeThreadRunDynamicImpl_(size_t thread_idx, uint64_t en
             if (cycle >= end_cycle) continue;
             local_done = false;
 
+            if constexpr (PushPeriodicCounters) {
+                if (counter_producer &&
+                    observe::ObservationManager::instance().nextPeriodicCounterCycle(
+                        cluster, run_start, period) <= cycle) {
+                    continue;
+                }
+            }
+
             if (!stable_sweep && migration_blocks_cluster(cluster, cycle)) continue;
 
             if (cluster < dynamic_cluster_unit_sampling_.size() &&
@@ -525,6 +533,7 @@ void TickSimulation::executeThreadRunDynamicImpl_(size_t thread_idx, uint64_t en
             newest_progress = std::max(newest_progress, progress.load(std::memory_order_relaxed));
         }
 
+        bool periodic_snapshot_pending = false;
         if constexpr (PushPeriodicCounters) {
             auto& obs_mgr = observe::ObservationManager::instance();
             for (size_t cluster : owned_clusters) {
@@ -540,6 +549,10 @@ void TickSimulation::executeThreadRunDynamicImpl_(size_t thread_idx, uint64_t en
                     size_t claim = SIZE_MAX;
                     if (!cluster_execution_owner_[cluster].compare_exchange_strong(
                             claim, thread_idx, std::memory_order_acq_rel)) {
+                        if (cluster_runtime_owner_[cluster].load(std::memory_order_acquire) ==
+                            thread_idx) {
+                            periodic_snapshot_pending = true;
+                        }
                         break;
                     }
                     if (cluster_runtime_owner_[cluster].load(std::memory_order_acquire) !=
@@ -550,10 +563,21 @@ void TickSimulation::executeThreadRunDynamicImpl_(size_t thread_idx, uint64_t en
                     }
 
                     const size_t snapshot_cluster = cluster;
-                    (void)obs_mgr.pushPeriodicCounterSnapshots(
+                    const bool pushed = obs_mgr.pushPeriodicCounterSnapshots(
                         nominal_cycle, std::span<const size_t>(&snapshot_cluster, 1),
                         *counter_producer);
                     cluster_execution_owner_[cluster].store(SIZE_MAX, std::memory_order_release);
+                    if (!pushed) {
+                        if (token.stop_requested()) return;
+                        if (services) {
+                            services->poll(service_cursor);
+                        }
+                        obs_mgr.verifyPeriodicCounterSnapshotProgress(
+                            nominal_cycle, std::span<const size_t>(&snapshot_cluster, 1),
+                            *counter_producer);
+                        periodic_snapshot_pending = true;
+                        break;
+                    }
 
                     const uint64_t next_cycle =
                         obs_mgr.nextPeriodicCounterCycle(cluster, run_start, period);
@@ -562,6 +586,9 @@ void TickSimulation::executeThreadRunDynamicImpl_(size_t thread_idx, uint64_t en
                 }
             }
         }
+        if (periodic_snapshot_pending) {
+            local_done = false;
+        }
 
         const bool globally_done = local_done && all_clusters_done();
         if (!globally_done && thread_idx == 0) {
@@ -569,6 +596,10 @@ void TickSimulation::executeThreadRunDynamicImpl_(size_t thread_idx, uint64_t en
         }
         serviceEpochFreeMigration_(thread_idx);
         if (globally_done) return;
+        if (periodic_snapshot_pending) {
+            std::this_thread::yield();
+            continue;
+        }
         if (made_progress) {
             if (blocker.cluster != SIZE_MAX &&
                 blocked_floor_needed > lookahead_floor_.load(std::memory_order_relaxed)) {

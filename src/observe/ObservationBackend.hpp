@@ -21,6 +21,8 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -55,7 +57,8 @@ namespace chronon::observe {
  * Perfetto timeline sinks on the scheduler's shared I/O lane.
  *
  * Output files:
- * - events.log       — text output (debug/info/warn/error, optional trace mirror).
+ * - events.log       — text output (debug/info/warn/error).
+ * - trace.log        — optional cycle-by-cycle simulation events.
  * - timeline.pftrace — Perfetto timeline (unit events, counter tracks, and the
  *                      scheduler execution timeline submitted at shutdown).
  * - counters.csv     — performance counter snapshots.
@@ -89,6 +92,7 @@ public:
         std::string simulation_name;
 
         size_t service_buffer_bytes = 16 * 1024 * 1024;
+        std::string trace_file;  ///< Empty disables text traces.
     };
 
     explicit ObservationBackend(ObservationQueue& queue);
@@ -289,9 +293,11 @@ private:
     /// or lexicographic UI sorting.
     void predeclareTimelineSourceTracks_();
 
-    /// Route a TimelineRecord (span begin/end or lane instant)
-    /// to the Perfetto timeline, maintaining the open-span table.
+    /// Decode once for the optional text and Perfetto outputs.
     void processTimelineEvent_(const std::byte* data, size_t data_size);
+    void writeTraceEvent_(const TimelineRecord& rec, const TimelineTrackInfo& track,
+                          std::span<const PerfettoTraceWriter::Annotation> annotations);
+    void flushTraceCycle_();
 
     /// Perfetto track for (timeline track id, slot), lazily created under the
     /// owning unit's track: single track, lane group + per-slot child, or
@@ -335,6 +341,27 @@ private:
     std::unique_ptr<LogFileSink> default_sink_;
     std::array<LogFileSink*, static_cast<size_t>(Channel::Count)> channel_sink_{};
     std::unordered_map<std::string, std::unique_ptr<LogFileSink>> custom_sinks_;
+
+    // One cycle can straddle I/O batches. Keep source-local ordering and
+    // concatenate in canonical unit order when the next cycle arrives.
+    struct TextTraceSink : LogFileSink {
+        std::filesystem::path path;
+        uint64_t cycle = 0;
+        std::vector<fmt::memory_buffer> by_source;
+        std::vector<uint16_t> active_sources;
+
+        void check() const {
+            if (!file) throw std::runtime_error("Text trace output failed: " + path.string());
+        }
+
+        void flushIfNeeded(bool force = false) {
+            if (!force && buffer.size() < TEXT_BUFFER_FLUSH_SIZE) return;
+            flush();
+            if (force) osFlush();
+            check();
+        }
+    };
+    std::unique_ptr<TextTraceSink> text_trace_;
 
     std::array<std::unordered_map<uint64_t, PipelineSliceNames>, 2> pipeline_slice_name_cache_;
     PipelineSliceNames pipeline_slice_name_scratch_;

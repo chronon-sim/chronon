@@ -203,14 +203,14 @@ public:
 
     bool fullForThread(size_t queue_id) const {
         if (queue_id >= thread_queues_.size()) return true;
-        const size_t lane_size = thread_queues_[queue_id]->size();
+        const size_t lane_size = thread_queues_[queue_id]->producerSize();
         return lane_size >= user_capacity_ ||
                lane_size >= thread_queues_[queue_id]->storageCapacity();
     }
 
     bool storageFullForThread(size_t queue_id) const {
-        return queue_id >= thread_queues_.size() ||
-               thread_queues_[queue_id]->size() >= thread_queues_[queue_id]->storageCapacity();
+        return queue_id >= thread_queues_.size() || thread_queues_[queue_id]->producerSize() >=
+                                                        thread_queues_[queue_id]->storageCapacity();
     }
 
     size_t admissionOccupancyForThread(size_t queue_id, uint64_t send_cycle) const noexcept {
@@ -256,7 +256,9 @@ public:
     }
 
     [[nodiscard]] bool hasManualPublication() const noexcept {
-        return manual_publication_.load(std::memory_order_acquire);
+        // Monotone sticky flag with no guarded non-atomic payload; actual
+        // messages synchronize via each lane's tail_ticket_.
+        return manual_publication_.load(std::memory_order_relaxed);
     }
 
     bool push(T data, uint64_t arrive_cycle) override {
@@ -400,6 +402,13 @@ public:
     size_t size() const override {
         if (shared_fifo_) return shared_fifo_->size;
         return ingressSize_();
+    }
+
+    // Aggregate queries have no per-producer credit ledger. Keep these on
+    // the final adapter so the interface defaults don't redispatch via this.
+    size_t admissionOccupancy(uint64_t) const override { return size(); }
+    std::optional<uint64_t> admissionMinArrivalCycle(uint64_t) const override {
+        return minArrivalCycle();
     }
 
     /** Entries still resident in per-Connection transport lanes. */

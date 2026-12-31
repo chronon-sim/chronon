@@ -412,6 +412,28 @@ void test_direct_spsc_adapter_differential_semantics() {
     std::cout << "PASSED\n";
 }
 
+void test_admission_after_untracked_pops() {
+    std::cout << "Testing admission after untracked pops... ";
+
+    MultiProducerQueueAdapter<int> queue(SIZE_MAX, 4);
+    const auto lane = queue.addProducerThread(1, false);
+    CHECK(queue.pushFromThread(lane, 10, 1));
+    CHECK(queue.tryPop(1) == 10);
+
+    // Reuse the same physical lane. Its head has advanced without a history entry.
+    queue.setCapacity(2);
+    CHECK(queue.admissionOccupancyForThread(lane, 2) == 0);
+    CHECK(!queue.admissionMinArrivalCycleForThread(lane, 2));
+    CHECK(queue.pushFromThread(lane, 20, 3));
+    CHECK(queue.tryPop(3) == 20);
+    CHECK(queue.admissionMinArrivalCycleForThread(lane, 3) == 3);
+    CHECK(queue.admissionOccupancyForThread(lane, 3) == 1);
+    CHECK(!queue.admissionMinArrivalCycleForThread(lane, 4));
+    CHECK(queue.admissionOccupancyForThread(lane, 4) == 0);
+
+    std::cout << "PASSED\n";
+}
+
 void test_direct_spsc_adapter_wraparound_and_backpressure() {
     std::cout << "Testing DirectSPSCQueueAdapter wraparound/backpressure... ";
 
@@ -493,6 +515,7 @@ int main() {
     test_single_thread_adapter_cycle_strict_admission();
     test_single_thread_adapter_expands_admission_history();
     test_direct_spsc_adapter_differential_semantics();
+    test_admission_after_untracked_pops();
     test_direct_spsc_adapter_wraparound_and_backpressure();
     test_direct_spsc_consume_ready_discard_path();
 

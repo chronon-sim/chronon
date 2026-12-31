@@ -137,6 +137,9 @@ struct TraceChannelConfig {
     bool enabled = false;
     std::optional<BackpressurePolicy> backpressure;
     std::optional<uint32_t> backpressure_max_spins;
+    /// Optional run-wide mirror of simulation events, independent of Perfetto.
+    bool text = false;
+    std::string file = "trace.log";
 };
 
 /**

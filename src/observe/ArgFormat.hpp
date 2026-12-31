@@ -26,8 +26,7 @@ namespace chronon::observe {
 /**
  * @brief Compute the byte size of a serialized argument of the given type.
  *
- * For fixed-size types, the size is known statically. For strings, scans
- * forward to the null terminator.
+ * C strings end at the first NUL. C++ strings preserve their full byte count.
  */
 inline size_t argSize(ArgType type, const std::byte* data, const std::byte* end) {
     switch (type) {
@@ -47,6 +46,12 @@ inline size_t argSize(ArgType type, const std::byte* data, const std::byte* end)
         case ArgType::Double:
         case ArgType::Pointer:
             return 8;
+        case ArgType::SizedString: {
+            uint16_t length;
+            if (static_cast<size_t>(end - data) < sizeof(length)) return 0;
+            std::memcpy(&length, data, sizeof(length));
+            return sizeof(length) + length;
+        }
         case ArgType::String: {
             const char* str = reinterpret_cast<const char*>(data);
             size_t len = 0;
@@ -135,6 +140,11 @@ inline std::string formatArgToString(const std::byte* data, ArgType type, bool h
             std::memcpy(&val, data, sizeof(val));
             snprintf(buf, sizeof(buf), "0x%lx", reinterpret_cast<uintptr_t>(val));
             return buf;
+        }
+        case ArgType::SizedString: {
+            uint16_t length;
+            std::memcpy(&length, data, sizeof(length));
+            return std::string(reinterpret_cast<const char*>(data + sizeof(length)), length);
         }
         case ArgType::String: {
             return std::string(reinterpret_cast<const char*>(data));

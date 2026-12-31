@@ -283,7 +283,7 @@ private:
  *   // Messages sent at cycle N arrive at cycle N+5
  */
 template <typename T>
-class Connection : public ConnectionBase {
+class Connection final : public ConnectionBase {
 public:
     using SharedBroadcast = detail::SharedBroadcastTransport<T>;
     using SharedBroadcastView = typename SharedBroadcast::View;
@@ -352,7 +352,7 @@ public:
         if (!shared_broadcast_) return std::nullopt;
 #if CHRONON_ENABLE_OUTPORT_CANCELLATION
         uint64_t head = shared_broadcast_->consumerSequence(shared_cursor_);
-        const uint64_t cancel_before = shared_cancel_before_.load(std::memory_order_acquire);
+        const uint64_t cancel_before = shared_cancel_before_.load(std::memory_order_relaxed);
         if (head < cancel_before) {
             head = cancel_before;
             shared_broadcast_->advance(shared_cursor_, head);
@@ -401,7 +401,8 @@ public:
             return true;
         }
 #if CHRONON_ENABLE_OUTPORT_CANCELLATION
-        const uint64_t epoch_snapshot = cancel_epoch_.load(std::memory_order_acquire);
+        // Producer-owned monotonic epoch; relaxed read avoids unnecessary acquire.
+        const uint64_t epoch_snapshot = cancel_epoch_.load(std::memory_order_relaxed);
 #endif
         const uint64_t arrive_cycle = send_cycle + delay_;
         // enqueue_cycle = sender's localCycle at push time. Every PortPolicy
@@ -767,7 +768,7 @@ private:
         if (dependency_only_transport_) return;
         const uint64_t arrive_cycle = send_cycle + delay_;
 #if CHRONON_ENABLE_OUTPORT_CANCELLATION
-        const uint64_t cancel_epoch = cancel_epoch_.load(std::memory_order_acquire);
+        const uint64_t cancel_epoch = cancel_epoch_.load(std::memory_order_relaxed);
 #endif
         bool ok = false;
         if (thread_queue_id_ != SIZE_MAX) {

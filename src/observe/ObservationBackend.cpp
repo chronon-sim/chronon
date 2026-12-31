@@ -176,6 +176,7 @@ void ObservationBackend::predeclareTimelineSourceTracks_() {
 }
 
 void ObservationBackend::finalizeOutput_() {
+    flushTraceCycle_();
     // Force OS flush on shutdown by resetting the timer
     last_os_flush_time_ = std::chrono::steady_clock::time_point{};
     flush_();
@@ -261,6 +262,12 @@ void ObservationBackend::runIO_() noexcept {
         timeline_sink_open_.store(false, std::memory_order_release);
         close([&] {
             if (counter_file_.is_open()) counter_file_.close();
+        });
+        close([&] {
+            if (text_trace_ && text_trace_->file.is_open()) {
+                text_trace_->file.close();
+                text_trace_->check();
+            }
         });
         close([&] {
             if (default_sink_ && default_sink_->file.is_open()) default_sink_->file.close();
@@ -357,7 +364,7 @@ void ObservationBackend::processEvent_(const ObservationQueue::RecordHeader* hea
         }
 
         case ObservationQueue::EventType::TIMELINE_EVENT: {
-            if (perfetto_writer_ && perfetto_writer_->isOpen()) {
+            if (text_trace_ || (perfetto_writer_ && perfetto_writer_->isOpen())) {
                 processTimelineEvent_(data, data_size);
             }
             break;

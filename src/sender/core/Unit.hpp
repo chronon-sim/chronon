@@ -139,7 +139,7 @@ public:
     /// enable it automatically once they are used.
     void enableActivityScheduling() noexcept {
         enableActivityScheduling_();
-        wake_tracking_enabled_.store(true, std::memory_order_release);
+        enableWakeTracking_();
         setNextActiveCycleMin_(local_cycle_);
     }
 
@@ -147,18 +147,13 @@ public:
     /// This is expressed in this Unit's local hardware clock edges.
     void sleepUntil(uint64_t cycle) noexcept {
         enableActivityScheduling_();
-        wake_tracking_enabled_.store(true, std::memory_order_release);
+        enableWakeTracking_();
         activity_control_used_.store(true, std::memory_order_relaxed);
         setSleepTarget_(cycle);
     }
 
     /// Disable the tick body until an external wakeAt() or port arrival wakes it.
-    void sleepForever() noexcept {
-        enableActivityScheduling_();
-        wake_tracking_enabled_.store(true, std::memory_order_release);
-        activity_control_used_.store(true, std::memory_order_relaxed);
-        setSleepTarget_(NEVER_ACTIVE);
-    }
+    void sleepForever() noexcept { sleepUntil(NEVER_ACTIVE); }
 
     /// Wake the unit no later than @p cycle. Safe for cross-thread producers.
     void wakeAt(uint64_t cycle) noexcept {
@@ -172,7 +167,7 @@ public:
     }
 
     bool acceptsPortWakeups() const noexcept {
-        return port_wake_enabled_.load(std::memory_order_acquire);
+        return port_wake_enabled_.load(std::memory_order_relaxed);
     }
 
     uint64_t activitySchedulingGeneration() const noexcept {
@@ -195,7 +190,7 @@ public:
             // too, but it is an additional wake hint and must not suppress the
             // normal interval cadence.
             const bool has_sleep_target = activity_control_used_.load(std::memory_order_relaxed);
-            wake_tracking_enabled_.store(true, std::memory_order_release);
+            enableWakeTracking_();
             enableActivityScheduling_();
             if (!has_sleep_target) {
                 setNextActiveCycleMin_(local_cycle_);
@@ -204,7 +199,7 @@ public:
     }
 
     uint32_t tickInterval() const noexcept {
-        return tick_interval_.load(std::memory_order_acquire);
+        return tick_interval_.load(std::memory_order_relaxed);
     }
 
     bool shouldRunTickAt(uint64_t cycle) const noexcept {
@@ -215,7 +210,7 @@ public:
         if (cycle < next) {
             return false;
         }
-        const uint32_t interval = tick_interval_.load(std::memory_order_acquire);
+        const uint32_t interval = tick_interval_.load(std::memory_order_relaxed);
         return interval <= 1 || (cycle % interval) == 0;
     }
 
@@ -228,7 +223,7 @@ public:
             return NEVER_ACTIVE;
         }
 
-        const uint32_t interval = tick_interval_.load(std::memory_order_acquire);
+        const uint32_t interval = tick_interval_.load(std::memory_order_relaxed);
         if (interval <= 1) {
             return base;
         }
@@ -368,7 +363,14 @@ private:
         }
     }
 
+    // Both flags only transition to true. Repeated sleeps need no shared writes here.
+    void enableWakeTracking_() noexcept {
+        if (wake_tracking_enabled_.load(std::memory_order_relaxed)) return;
+        wake_tracking_enabled_.store(true, std::memory_order_release);
+    }
+
     void enableActivityScheduling_() noexcept {
+        if (port_wake_enabled_.load(std::memory_order_relaxed)) return;
         if (!port_wake_enabled_.exchange(true, std::memory_order_acq_rel)) {
             publishActivityScheduling_();
         }

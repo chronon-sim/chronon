@@ -52,6 +52,12 @@ class VersionedRegister {
     uint32_t depth_;
     std::atomic<uint32_t> write_head_{0};
 
+    uint32_t nextIndex_(uint32_t head) const noexcept {
+        const uint32_t mask = depth_ - 1;
+        if ((depth_ & mask) == 0) return (head + 1) & mask;
+        return head == mask ? 0 : head + 1;
+    }
+
 public:
     static constexpr uint32_t kDefaultDepth = 16;
 
@@ -116,21 +122,23 @@ public:
 
     CHRONON_NO_TSAN void write(T value, uint64_t write_cycle) {
         uint32_t head = write_head_.load(std::memory_order_relaxed);
-        uint32_t next = (head + 1) % depth_;
+        const uint32_t next = nextIndex_(head);
         versions_[next] = {value, write_cycle};
         write_head_.store(next, std::memory_order_release);
     }
 
     CHRONON_NO_TSAN T read(uint64_t reader_cycle) const {
-        uint32_t head = write_head_.load(std::memory_order_acquire);
-        for (uint32_t i = 0; i < depth_; ++i) {
-            auto idx = (head + depth_ - i) % depth_;
-            auto& v = versions_[idx];
+        const uint32_t head = write_head_.load(std::memory_order_acquire);
+        const uint32_t mask = depth_ - 1;
+        uint32_t idx = head;
+        for (uint32_t i = 0; i < mask; ++i) {
+            const auto& v = versions_[idx];
             if (v.cycle <= reader_cycle) {
                 return v.value;
             }
+            idx = (depth_ & mask) == 0 ? ((idx - 1) & mask) : (idx ? idx - 1 : mask);
         }
-        return versions_[(head + 1) % depth_].value;
+        return versions_[idx].value;  // Oldest retained version.
     }
 
     CHRONON_NO_TSAN T readLatest() const {
@@ -144,7 +152,7 @@ public:
         for (auto& v : versions_) {
             v = {value, 0};
         }
-        write_head_.store(0, std::memory_order_relaxed);
+        write_head_.store(0, std::memory_order_release);
     }
 
     uint32_t depth() const { return depth_; }

@@ -143,6 +143,50 @@ void testFullDevice() {
     }
 }
 
+void testTextTrace(const std::filesystem::path& root) {
+    ObservationQueue queue(4096);
+    ObservationBackend::Config config;
+    config.output_dir = (root / "text").string();
+    config.enable_counter_csv = false;
+    for (const char* alias : {"./timeline.pftrace", "../latest/timeline.pftrace"}) {
+        config.trace_file = alias;
+        ObservationBackend backend(queue, config);
+        bool rejected = false;
+        try {
+            backend.start();
+        } catch (const std::invalid_argument& error) {
+            rejected =
+                std::string_view(error.what()).find("timeline.pftrace") != std::string_view::npos;
+        }
+        CHECK(rejected);
+        CHECK(!std::filesystem::exists(backend.outputDir() / "timeline.pftrace"));
+    }
+    config.timeline_enabled = false;
+    config.trace_file = "trace.log";
+    ObservationBackend backend(queue, config);
+    ObservationContext context(&queue, [] { return 0ULL; }, 0, "producer", 1);
+    context.enableCategory(category::TRACE);
+    const auto track = TimelineTrackRegistry::instance().registerTrack(
+        {"events", 1, 1, TimelineTrackInfo::Layout::Normal});
+    backend.start();
+    CHECK(context.timelineEvent(category::TRACE, TimelineEventKind::Instant, track, 0,
+                                EventName<"final">::ref().id, 0, nullptr, 0));
+    {
+        FileSizeLimit limit(1);
+        backend.stop();
+        bool failed = false;
+        try {
+            backend.rethrowIfFailed();
+        } catch (const std::runtime_error& error) {
+            failed = std::string_view(error.what()).find("trace.log") != std::string_view::npos;
+        }
+        CHECK(failed);
+    }
+    backend.start();
+    backend.stop();
+    backend.rethrowIfFailed();
+}
+
 struct ClockProducer : chronon::sender::TickableUnit {
     explicit ClockProducer(std::string name) : TickableUnit(std::move(name)) {}
     void tick() override {
@@ -386,6 +430,7 @@ int main(int argc, char** argv) {
         testBackend(root, true, mode == "service", true);
     } else if (mode == "immediate" || mode == "async" || mode == "final_flush") {
         testBackend(root, mode != "immediate", mode != "final_flush");
+        if (mode == "final_flush") testTextTrace(root);
     } else if (mode == "manager_stop" || mode == "manager_shutdown") {
         testManager(root, mode == "manager_shutdown");
     } else {

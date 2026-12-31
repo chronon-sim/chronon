@@ -13,6 +13,7 @@
 #include <thread>
 
 #include "ObserveApi.hpp"
+#include "ThreadContext.hpp"
 #include "ThreadContextManager.hpp"
 
 namespace chronon::observe {
@@ -128,6 +129,10 @@ void ObservationManager::initializeLocked_(const ObservationYAMLConfig& config) 
     backend_config.info_file = ul.info_channel.file;
     backend_config.warn_file = ul.warn_channel.file;
     backend_config.error_file = ul.error_channel.file;
+    if (ul.enabled && ul.trace_channel.enabled && ul.trace_channel.text) {
+        backend_config.trace_file =
+            ul.trace_channel.file.empty() ? "trace.log" : ul.trace_channel.file;
+    }
 
     backend_config.timeline_enabled = config.timeline.enabled;
     backend_config.timeline_file = config.timeline.file;
@@ -171,7 +176,10 @@ void ObservationManager::applyConfigToContext(ObservationContext& ctx,
 
     ctx.setCountersEnabled(counters_config.enabled);
     ctx.setTraceChannelEnabled(unified_config.enabled && unified_config.trace_channel.enabled);
-    ctx.setTimelineEventsEnabled(config_.timeline.enabled);
+    const auto& logging = config_.unified_logging;
+    ctx.setTimelineEventsEnabled(
+        config_.timeline.enabled ||
+        (logging.enabled && logging.trace_channel.enabled && logging.trace_channel.text));
     configureUnified(ctx, unified_config);
 }
 
@@ -455,6 +463,23 @@ bool ObservationManager::pushPeriodicCounterSnapshots(uint64_t cycle,
                                                       ThreadContext& producer) noexcept {
     if (!periodicCounterSnapshotsEnabled()) return false;
     return counter_registry_.pushOwnerSnapshots(cycle, cluster_ids, producer);
+}
+
+void ObservationManager::verifyPeriodicCounterSnapshotProgress(uint64_t cycle,
+                                                               std::span<const size_t> cluster_ids,
+                                                               ThreadContext& producer) {
+    if (backend_) {
+        backend_->rethrowIfFailed();
+    }
+    const size_t capacity = producer.queue().capacity();
+    if (!counter_registry_.canPushOwnerSnapshots(cycle, cluster_ids, capacity) ||
+        !ThreadContextManager::instance().wakeBackend()) {
+        if (backend_) {
+            backend_->rethrowIfFailed();
+        }
+        throw std::runtime_error("periodic counter snapshot queue exhausted");
+    }
+    ThreadContextManager::instance().helpService();
 }
 
 uint64_t ObservationManager::nextPeriodicCounterCycle(size_t cluster_id, uint64_t run_start,
